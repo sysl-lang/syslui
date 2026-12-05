@@ -54,7 +54,6 @@ impl View for Both
         self.under.paint(c, r)
         self.over.paint(c, r)
     end paint
-end Both
 
 // An overlay with no catcher: what is beside its rectangle stays live.
 private bare(open: &Signal[bool], content: &View, at: Rect) -> &View =

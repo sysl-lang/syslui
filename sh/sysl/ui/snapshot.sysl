@@ -690,7 +690,6 @@ impl Canvas for Survey
     end take_overlays
 
     hit(*self, r: Rect, f: &Fn() -> unit) = ()
-end Survey
 
 // The word an entry from `.named` has until `close` knows what it contains.
 private const NAMED: string = "named"

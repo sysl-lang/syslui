@@ -328,7 +328,6 @@ impl View for Split
                                if self.vertical then range + " vertical" else range)
                     None -> ()
     end paint
-end Split
 
 // Panes side by side, left to right, with a draggable rule between each pair. See `sized` and
 // `flexed`.

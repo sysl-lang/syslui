@@ -16,7 +16,6 @@ impl View for Probe
         self.seen.set(s"${r.x},${r.y} ${r.w}x${r.h}")
         c.fill(r, self.ink)
     end paint
-end Probe
 
 private probe(seen: &Signal[string]) -> &View = Probe(seen, 0x336699u32)
 
@@ -32,7 +31,6 @@ impl View for Pair
     paint(&self, c: *Canvas, r: Rect)
         self.first.paint(c, r)
         self.second.paint(c, r)
-end Pair
 
 private val WIDE: Rect = Rect(0, 0, 1000, 100)
 

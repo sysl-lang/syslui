@@ -123,7 +123,6 @@ impl View for Field
             Some(n) -> n.close()
             None -> ()
     end paint
-end Field
 
 // The two keys a field hands back to the application, in the order they arrived.
 private answer(f: &Field, ps: []const Press)

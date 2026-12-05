@@ -708,7 +708,6 @@ impl Pointing for Recorder
     end let_go
 
     override counted(*self, n: int) = self.board.counted(n)
-end Recorder
 
 // A radius, written only when there is one.
 private radii(radius: int) -> string = if radius == 0 then "" else s" r${radius}"
@@ -991,7 +990,6 @@ impl Canvas for Recorder
         self.raised = buf()
         out
     end take_overlays
-end Recorder
 
 // The default font is eight by sixteen at a size of sixteen, which is what every measurement in the
 // package's own tests is written in terms of.
@@ -1039,7 +1037,6 @@ impl View for PointerReader
     measure(&self, c: *Canvas, avail: Size) -> Size = avail
 
     paint(&self, c: *Canvas, r: Rect) = (self.read)(c, r)
-end PointerReader
 
 impl Canvas for Blind
     fill(*self, r: Rect, color: u32, radius: int) = ()
@@ -1071,6 +1068,5 @@ impl Canvas for Blind
     raise_above(*self, v: &View, at: Rect) = ()
 
     take_overlays(*self) -> Buf[Overlay] = buf()
-end Blind
 
 blind() -> Blind = Blind()

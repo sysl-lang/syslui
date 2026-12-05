@@ -147,7 +147,6 @@ impl View for Grid
 
             if c.visible(at) then v[i].paint(c, at)
     end paint
-end Grid
 
 // Children on the theme's grid.
 //

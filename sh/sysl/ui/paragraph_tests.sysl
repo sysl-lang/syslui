@@ -29,7 +29,6 @@ impl View for Marker
     measure(&self, c: *Canvas, avail: Size) -> Size = Size(10, 40)
 
     paint(&self, c: *Canvas, r: Rect) = self.seen.set(s"${r.x},${r.y} ${r.w}x${r.h}")
-end Marker
 
 // ## Where lines break
 

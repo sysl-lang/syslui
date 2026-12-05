@@ -53,7 +53,6 @@ impl View for Column
 
             y += h + self.spacing
     end paint
-end Column
 
 // Children laid left to right, each as wide as it asks to be and as tall as the row.
 struct Row
@@ -80,7 +79,6 @@ impl View for Row
 
             x += w + self.spacing
     end paint
-end Row
 
 // Measure every child along the axis, and say how much room is left and how much of it is wanted.
 //

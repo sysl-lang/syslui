@@ -170,7 +170,6 @@ impl View for Scroll
             self.bar(c, window, inner.h)
             self.follow(c, window, inner.h)
     end paint
-end Scroll
 
 // **The offset is passed in rather than made here**, which is the whole finding above expressed as
 // a signature. A caller that wants a list to remember where it was keeps the signal; one that does

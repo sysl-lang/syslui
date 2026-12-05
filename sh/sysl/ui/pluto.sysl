@@ -571,7 +571,6 @@ impl Canvas for PlutoCanvas
         self.raised = buf()
         out
     end take_overlays
-end PlutoCanvas
 
 impl Pointing for PlutoCanvas
     press(*self, x: int, y: int, b: PointerButton)
@@ -591,7 +590,6 @@ impl Pointing for PlutoCanvas
     end let_go
 
     override counted(*self, n: int) = self.board.counted(n)
-end PlutoCanvas
 
 // A canvas over a plutovg canvas and a face, at a size in pixels.
 //

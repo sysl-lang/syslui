@@ -685,7 +685,6 @@ impl Canvas for Counting
     take_overlays(*self) -> Buf[Overlay] = buf()
 
     hit(*self, r: Rect, f: &Fn() -> unit) = ()
-end Counting
 
 @test
 private a_normal_frame_asks_once_per_control_and_never_for_text()
