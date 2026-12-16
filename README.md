@@ -497,6 +497,36 @@ below it is also built once. A header reading the signal live would move its ind
 tab was tapped while the panel waited for the rebuild — one frame of the bar highlighting the wrong
 thing.
 
+## Docked tool windows
+
+`dock(left, right, bottom)` is the arrangement — a centre with a tool window on each of three edges,
+one shown per edge — and `docked(d, center, id -> view)` is its view. Tools are registered under a
+stable id; the application's commands then `show`, `hide`, `toggle`, `move`, `cycle` (left, right,
+bottom, round) and `maximize` / `restore` them by id.
+
+```
+val tools = dock(signal(260), signal(244), signal(192))
+
+tools.register("project", DockEdge.Left, shown = true).unwrap()
+tools.register("structure", DockEdge.Right).unwrap()
+
+docked(tools, editor, id -> if id == "project" then tree else outline)
+```
+
+- **It is built from `split_row` and `split_column`**, so dragging a rule, the resize cursor, the
+  double-click reset and the snapshot's `divider` entries are the splitter's. The application routes
+  no pointer event by hand.
+- **The sizes are the application's** `Signal[int]`s, shown no smaller than the minimums
+  (`side_min`, `bottom_min`, and `center_width` × `center_height` for the centre). A window too small
+  for an edge closes it without writing to its signal, so it comes back at its size.
+- **Only the tools that can be seen are built**, and every change to the dock asks for a rebuild.
+- **A maximize is transient**: showing a tool or hiding the maximized one ends it, and it is not
+  part of the arrangement.
+- **`d.arrangement()` is a typed `DockArrangement`** (sizes, and each tool's edge and whether it is
+  shown); `to_text()` writes a versioned text (`dock 1`, a `sizes` line, a `tool` line each) and
+  `DockArrangement.parse(text)` reads one back, refusing anything malformed with the line and what was
+  wrong (`DockTextError`). `d.apply(a)` takes it on, passing over ids no longer registered.
+
 ## Spacing
 
 ```
