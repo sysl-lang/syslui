@@ -495,19 +495,19 @@ private a_multiline_comment_follows_edits_undo_redo_and_scrolling()
     val e = code_editor(d, 1, highlighter = toy(signal(0)))
     val r = Rect(0, 0, 400, 64)
 
-    assert(painted(&framed(e, r), "val", COMMENT))
+    assert(painted(framed(e, r), "val", COMMENT))
 
     d.select_range(Pos(0, 0), Pos(0, 2))
     d.insert("")
-    assert(painted(&framed(e, r), "val", KEYWORD))
+    assert(painted(framed(e, r), "val", KEYWORD))
 
     d.undo()
-    assert(painted(&framed(e, r), "val", COMMENT))
+    assert(painted(framed(e, r), "val", COMMENT))
     d.redo()
-    assert(painted(&framed(e, r), "val", KEYWORD))
+    assert(painted(framed(e, r), "val", KEYWORD))
     d.undo()
     e.scroll_by(1, 0)
-    assert(painted(&framed(e, r), "val", COMMENT))
+    assert(painted(framed(e, r), "val", COMMENT))
 end a_multiline_comment_follows_edits_undo_redo_and_scrolling
 
 @test
@@ -517,7 +517,7 @@ private the_plain_highlighter_colours_nothing_and_a_clipped_run_keeps_its_colour
 
     assert_eq(out.spans.len(), 0usize)
     assert_eq(out.state, h.initial())
-    assert(plain(&framed(code_editor(document("val x = 1"), 1), Rect(0, 0, 400, 32)), "val x = 1"))
+    assert(plain(framed(code_editor(document("val x = 1"), 1), Rect(0, 0, 400, 32)), "val x = 1"))
 
     val e = code_editor(document("val answer"), 1, highlighter = toy(signal(0)))
 
@@ -525,8 +525,8 @@ private the_plain_highlighter_colours_nothing_and_a_clipped_run_keeps_its_colour
 
     val c = framed(e, Rect(0, 0, 400, 32))
 
-    assert(painted(&c, "al", KEYWORD), s"cut to its last two letters:\n${c.dump()}")
-    assert(plain(&c, " answer"))
+    assert(painted(c, "al", KEYWORD), s"cut to its last two letters:\n${c.dump()}")
+    assert(plain(c, " answer"))
 end the_plain_highlighter_colours_nothing_and_a_clipped_run_keeps_its_colour
 
 // **An edit that leaves its row's state as it was stops after that row.**

@@ -276,7 +276,7 @@ struct Editor
                 val from = if k == 0 then self.hl.initial() else self.shades[usize(k - 1)].after
                 val h = self.hl.highlight(self.doc.line(k), from)
 
-                self.shades.set(usize(k), Shade(true, from, h.state, h.spans))
+                self.shades[usize(k)] = Shade(true, from, h.state, h.spans)
 
                 // **The row below was highlighted from what this one used to leave.** If that has
                 // changed, so may it; if not, it -- and everything under it -- still stands.
@@ -284,7 +284,7 @@ struct Editor
                     val below = self.shades[usize(k + 1)]
 
                     if below.fresh && below.before != h.state
-                        self.shades.set(usize(k + 1), Shade(false, below.before, below.after, below.spans))
+                        self.shades[usize(k + 1)] = Shade(false, below.before, below.after, below.spans)
 
             k += 1
 
@@ -499,7 +499,7 @@ impl View for Editor
 
         Size(self.width, self.rows * (if h < 1 then 1 else h))
 
-    weight(&self) -> int = 1
+    override weight(&self) -> int = 1
 
     paint(&self, c: *Canvas, r: Rect) = self.frame(c, r)
 
