@@ -239,7 +239,7 @@ struct Document
         val n = self.line_count()
         val r0 = if from.row < 0 then 0 elif from.row >= n then n - 1 else from.row
 
-        for step in 0..n + 1
+        for step in 0..n
             val r = (r0 + step) % n
             val s = self.line(r)
             val c0 = if step == 0 then from.col else 0

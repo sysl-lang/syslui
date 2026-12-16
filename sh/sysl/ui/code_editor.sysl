@@ -327,7 +327,7 @@ struct Editor
         self.gutter(c, r, gutter, last)
         c.clip(inner)
 
-        for row in self.first..last + 1
+        for row in self.first..last
             self.row(c, row, r.y + (row - self.first) * self.pitch, mine)
 
         c.unclip()
@@ -408,7 +408,7 @@ struct Editor
         val look = c.theme()
         val at = self.doc.caret().row
 
-        for row in self.first..last + 1
+        for row in self.first..last
             val y = r.y + (row - self.first) * self.pitch
             val num = s"${row + 1}"
             val w = int(num.len) * self.cell
