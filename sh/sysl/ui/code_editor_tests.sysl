@@ -1,0 +1,624 @@
+module sh.sysl.ui
+
+import sysl.buf.{Buf, buf}
+
+// The code editor: its document, its keys, its frame and its highlighting.
+
+private const COMMENT: u32 = 0x799088
+private const KEYWORD: u32 = 0xC4A0FB
+
+// A highlighter that knows block comments and the word `val`, and counts the rows it was asked for.
+//
+// **Its state is 1 inside a comment and 0 outside**, which is the smallest state machine where an edit
+// on one row changes the colour of rows below it.
+private struct Toy
+    calls: &Signal[int]
+end Toy
+
+impl LineHighlighter for Toy
+    initial(*self) -> int = 0
+
+    highlight(*self, line: string, state: int) -> Highlighted
+        self.calls.set(self.calls.read() + 1)
+
+        var spans: Buf[Span] = buf()
+        var st = state
+        var i = 0usize
+        val n = line.len
+
+        while i < n
+            if st == 1
+                line.index_of_from("*/", i) match
+                    Some(j) ->
+                        spans.push(Span(int(i), int(j) + 2, COMMENT))
+                        i = j + 2
+                        st = 0
+                    None ->
+                        spans.push(Span(int(i), int(n), COMMENT))
+                        i = n
+            else
+                val k = line.index_of_from("/*", i).unwrap_or(n)
+                var w = i
+
+                loop
+                    line.index_of_from("val", w) match
+                        Some(v) ->
+                            if v + 3 > k then break
+                            spans.push(Span(int(v), int(v) + 3, KEYWORD))
+                            w = v + 3
+                        None -> break
+
+                i = k
+                if k < n then st = 1
+
+        Highlighted(spans, st)
+    end highlight
+
+private toy(calls: &Signal[int]) -> &LineHighlighter = Toy(calls)
+
+// Whether a frame drew `text` in `color`: an `ink` and the `text` it tints.
+private painted(c: &Recorder, text: string, color: u32) -> bool
+    val v = c.ops.view()
+
+    for i in 1..<v.len
+        if v[i - 1] == s"ink #${color}" && v[i].ends_with(s"'${text}'") then return true
+
+    false
+end painted
+
+// Whether a frame drew `text` in the theme's own ink, with no `ink` before it.
+private plain(c: &Recorder, text: string) -> bool
+    val v = c.ops.view()
+
+    for i in 1..<v.len
+        if v[i].ends_with(s"'${text}'") && v[i].starts_with("text ") && !v[i - 1].starts_with("ink ") then return true
+
+    false
+end plain
+
+// A fresh frame of `e` on a recorder in `r`.
+private framed(e: &Editor, r: Rect) -> Recorder
+    var c = recorder()
+
+    e.paint(&c, r)
+    c
+end framed
+
+// The platform's shortcut key with `k`, whichever key that is on the machine running the test.
+private shortcut(k: Key, shift: bool = false) -> Press = press(k, shift = shift, ctrl = !COMMAND_IS_CMD, cmd = COMMAND_IS_CMD)
+
+// ## The document
+
+// `tests/edit.avin`'s editing case, with its columns counted in bytes: `🔎` is four and `é` two.
+@test
+private a_multiline_utf8_selection_with_crlf_undoes_back_to_the_save_point()
+    val d = document("café\r\n🔎!\r\n")
+
+    d.go(1, 4)
+    d.go(0, 3, true)
+    assert_eq(d.selected(), "é\n🔎")
+
+    d.insert("X\nY")
+    assert_eq(d.text(), "cafX\r\nY!\r\n")
+
+    d.mark_saved()
+    d.erase(-1)
+    d.undo()
+    assert(!d.dirty(), "undone to the save point")
+
+    d.undo()
+    assert_eq(d.text(), "café\r\n🔎!\r\n")
+    assert(d.dirty(), "before the save point")
+
+    d.redo()
+    assert(!d.dirty(), "redone to the save point")
+
+    d.select_all()
+    d.insert("")
+    assert_eq(d.text(), "")
+
+    d.erase(-1)
+    d.erase(1)
+    assert(d.caret() == Pos(0, 0))
+end a_multiline_utf8_selection_with_crlf_undoes_back_to_the_save_point
+
+// `tests/edit.avin`'s navigation case: a search that wraps, and a vertical move that keeps its
+// column across an empty row.
+@test
+private search_wraps_and_a_vertical_move_keeps_its_column()
+    val d = document("éaabc\n\naa")
+
+    assert(d.find_next("aa"))
+    assert(d.caret() == Pos(0, 4), "after the first, a byte past é")
+    assert(d.find_next("aa"))
+    assert(d.caret() == Pos(2, 2), "wrapped down to the last row")
+
+    d.vertical(-1)
+    assert(d.caret() == Pos(1, 0), "an empty row holds the caret at its start")
+    d.vertical(-1)
+    assert(d.caret() == Pos(0, 3), "and the column comes back: two cells, three bytes")
+
+    d.go(1, 0)
+    d.erase(-1)
+    assert_eq(d.text(), "éaabc\naa")
+end search_wraps_and_a_vertical_move_keeps_its_column
+
+@test
+private an_empty_document_is_one_empty_row_and_erasing_in_it_is_not_an_edit()
+    val d = document("")
+
+    assert_eq(d.line_count(), 1)
+    assert_eq(d.line(0), "")
+    assert_eq(d.text(), "")
+    assert_eq(d.selected(), "")
+
+    d.erase(-1)
+    d.erase(1)
+    d.horizontal(1)
+    d.vertical(1)
+
+    assert(d.caret() == Pos(0, 0))
+    assert(!d.can_undo(), "nothing was changed, so nothing to undo")
+    assert(!d.dirty())
+    assert(d.find(" ", Pos(0, 0)).is_none())
+    assert(!d.find_next(""), "an empty query finds nothing")
+
+    val e = code_editor(d, 1)
+    var c = framed(e, Rect(0, 0, 200, 64))
+
+    assert(c.dump().contains("text "), s"the line number is drawn:\n${c.dump()}")
+end an_empty_document_is_one_empty_row_and_erasing_in_it_is_not_an_edit
+
+// **The first line break decides the ending**, and no row ever holds a `\r` that came before a `\n`.
+@test
+private mixed_line_endings_save_in_the_first_ones_kind()
+    val crlf = document("a\r\nb\nc")
+
+    assert_eq(crlf.line_count(), 3)
+    assert_eq(crlf.line(1), "b")
+    assert_eq(crlf.text(), "a\r\nb\r\nc")
+    assert_eq(crlf.line_ending(), "\r\n")
+
+    val lf = document("a\nb\r\nc\r")
+
+    assert_eq(lf.line(1), "b")
+    assert_eq(lf.line(2), "c\r", "a lone \\r is not a line break and is kept")
+    assert_eq(lf.text(), "a\nb\nc\r")
+
+    lf.go(0, 1)
+    lf.insert("x\r\ny")
+    assert_eq(lf.line(0), "ax")
+    assert_eq(lf.line(1), "y")
+    assert_eq(lf.text(), "ax\ny\nb\nc\r")
+
+    val one = document("no break")
+
+    assert_eq(one.line_ending(), "\n")
+    assert_eq(document("\r\n").line_count(), 2)
+    assert_eq(document("\r\n").text(), "\r\n")
+end mixed_line_endings_save_in_the_first_ones_kind
+
+@test
+private undo_keeps_two_hundred_steps_and_no_more()
+    val d = document("")
+
+    for i in 0..<205
+        d.insert("x")
+
+    for i in 0..<210
+        d.undo()
+
+    assert_eq(d.text(), "xxxxx", "the first five fell off the end")
+    assert(!d.can_undo())
+    assert(d.dirty(), "the save point was one of the forgotten")
+
+    for i in 0..<300
+        d.redo()
+
+    assert_eq(d.line(0).len, 205usize, "every kept step comes back")
+    assert(!d.can_redo())
+end undo_keeps_two_hundred_steps_and_no_more
+
+@test
+private undo_across_the_save_point_and_a_new_edit_after_it()
+    val d = document("a")
+
+    d.go(0, 1)
+    d.insert("b")
+    d.mark_saved()
+    d.insert("c")
+    assert(d.dirty())
+
+    d.undo()
+    assert(!d.dirty(), "back at what was saved")
+    d.undo()
+    assert(d.dirty(), "before what was saved")
+    assert_eq(d.text(), "a")
+    d.redo()
+    assert(!d.dirty())
+
+    d.insert("z")
+    assert(d.dirty(), "a new edit is a new version even after an undo")
+    assert(!d.can_redo(), "and it drops the redo")
+    d.undo()
+    assert(!d.dirty())
+    assert_eq(d.text(), "ab")
+end undo_across_the_save_point_and_a_new_edit_after_it
+
+@test
+private the_caret_at_the_end_of_the_last_line_stays_there()
+    val d = document("one\ntwo")
+
+    d.go(LINE_END, LINE_END)
+    assert(d.caret() == Pos(1, 3))
+
+    d.horizontal(1)
+    assert(d.caret() == Pos(1, 3), "right at the very end")
+    d.vertical(1)
+    assert(d.caret() == Pos(1, 3), "down from the last row")
+    d.erase(1)
+    assert(!d.can_undo(), "delete at the end changes nothing")
+
+    d.insert("!")
+    assert_eq(d.text(), "one\ntwo!")
+    d.erase(-1)
+    assert_eq(d.text(), "one\ntwo")
+end the_caret_at_the_end_of_the_last_line_stays_there
+
+// **A column is a byte, and where it is shown counts a tab as four.**
+@test
+private tabs_are_four_cells_for_vertical_moves_and_clicks()
+    assert_eq(display_column("\tab", 1), 4)
+    assert_eq(display_column("\tab", 2), 5)
+    assert_eq(display_column("é\t", 3), 5)
+    assert_eq(column_for("\tab", 1), 0, "nearer the tab's start")
+    assert_eq(column_for("\tab", 3), 1, "nearer its end")
+    assert_eq(column_for("\tab", 99), 3)
+
+    val d = document("\tx\nabcdef")
+
+    d.go(0, 2)
+    d.vertical(1)
+    assert(d.caret() == Pos(1, 5), "under the x, five cells in")
+    d.vertical(-1)
+    assert(d.caret() == Pos(0, 2))
+end tabs_are_four_cells_for_vertical_moves_and_clicks
+
+@test
+private a_selection_across_tabs_paints_in_cells()
+    val d = document("\tab\n\tcd\nzz")
+    val e = code_editor(d, 1)
+
+    d.select_range(Pos(0, 1), Pos(1, 2))
+    assert_eq(d.selected(), "ab\n\tc")
+
+    val c = framed(e, Rect(0, 0, 400, 64))
+    val sel = dark().selection
+
+    // The gutter is five cells of eight: three digits and a cell either side.
+    assert(c.dump().contains(s"fill 72,0 24x16 #${sel}\n"), s"row 0 from cell 4 past its end:\n${c.dump()}")
+    assert(c.dump().contains(s"fill 40,16 40x16 #${sel}\n"), "row 1 from its start to cell 5")
+    assert(c.dump().contains("text 40,0 48x16 '    ab'"), "the tab drawn as four cells")
+    assert(!c.dump().contains(s"fill 40,32"), "row 2 is not selected")
+end a_selection_across_tabs_paints_in_cells
+
+@test
+private word_motion_crosses_rows_at_their_ends()
+    val d = document("one two\nthree")
+
+    d.horizontal(1, by_word = true)
+    assert(d.caret() == Pos(0, 3))
+    d.horizontal(1, by_word = true)
+    assert(d.caret() == Pos(0, 7))
+    d.horizontal(1, by_word = true)
+    assert(d.caret() == Pos(1, 0), "past the end of a row is the next one's start")
+    d.horizontal(-1, by_word = true)
+    assert(d.caret() == Pos(0, 7))
+    d.horizontal(-1, true, true)
+    assert_eq(d.selected(), "two")
+end word_motion_crosses_rows_at_their_ends
+
+@test
+private find_wraps_round_to_the_row_it_began_on()
+    val d = document("ab ab\ncd")
+
+    assert(d.find("ab", Pos(0, 1)) == Some(Pos(0, 3)))
+    assert(d.find("ab", Pos(1, 0)) == Some(Pos(0, 0)), "wraps to the top")
+    assert(d.find("ab", Pos(0, 4)) == Some(Pos(0, 0)), "and round to its own row's start")
+    assert(d.find("zz", Pos(0, 0)).is_none())
+    assert(d.find("b\nc", Pos(0, 0)).is_none(), "no row holds a line break")
+end find_wraps_round_to_the_row_it_began_on
+
+// ## The editor's keys
+
+// `tests/edit.avin`'s viewport case: a scroll, a click, keys, and the text's far end.
+@test
+private a_scrolled_editor_places_a_click_and_takes_keys()
+    val d = document("abc\nxyz\nlast")
+    val e = code_editor(d, 1)
+    val r = Rect(0, 0, 500, 32)
+
+    framed(e, r)
+    e.scroll_by(1, 0)
+    framed(e, r)
+    assert_eq(e.first_row(), 1)
+
+    var c = recorder()
+
+    c.point(48, 5, true)
+    e.paint(&c, r)
+    c.keys_done()
+    c.point(48, 5, false)
+    assert(d.caret() == Pos(1, 1), s"one cell into the first row shown, at ${d.caret().row},${d.caret().col}")
+
+    assert(e.press(press(Key.Right, shift = true)) == Outcome.Handled)
+    assert_eq(d.selected(), "y")
+    e.press(press(Key.Backspace))
+    assert_eq(d.text(), "abc\nxz\nlast")
+    e.press(shortcut(Key.Typed("z")))
+    assert_eq(d.text(), "abc\nxyz\nlast")
+    e.press(press(Key.Down, cmd = true))
+    assert(d.caret() == Pos(2, 4))
+end a_scrolled_editor_places_a_click_and_takes_keys
+
+@test
+private the_shortcut_table()
+    val d = document("  one\ntwo")
+    val e = code_editor(d, 1)
+
+    d.go(0, 5)
+    assert(e.press(press(Key.Left, cmd = true)) == Outcome.Handled)
+    assert(d.caret() == Pos(0, 0), "line start")
+    e.press(press(Key.Right, cmd = true, shift = true))
+    assert_eq(d.selected(), "  one")
+    e.press(press(Key.Up, cmd = true))
+    assert(d.caret() == Pos(0, 0), "text start")
+
+    e.press(shortcut(Key.Typed("a")))
+    assert_eq(d.selected(), "  one\ntwo")
+    assert(e.press(shortcut(Key.Typed("c"))) == Outcome.Copy("  one\ntwo"))
+    assert_eq(d.text(), "  one\ntwo", "a copy changes nothing")
+
+    d.select_range(Pos(1, 0), Pos(1, 3))
+    assert(e.press(shortcut(Key.Typed("x"))) == Outcome.Cut("two"))
+    assert_eq(d.text(), "  one\n")
+    assert(e.press(shortcut(Key.Typed("x"))) == Outcome.Handled, "nothing to cut")
+    assert(e.press(shortcut(Key.Typed("v"))) == Outcome.Paste)
+    e.paste("TWO")
+    assert_eq(d.text(), "  one\nTWO")
+    e.press(shortcut(Key.Typed("z")))
+    e.press(shortcut(Key.Typed("z")))
+    assert_eq(d.text(), "  one\ntwo", "the paste and the cut undone")
+    e.press(shortcut(Key.Typed("z"), shift = true))
+    assert_eq(d.text(), "  one\n", "redo")
+
+    d.go(0, 5)
+    e.press(press(Key.Enter))
+    assert_eq(d.line(1), "  ", "Enter keeps the indentation")
+    e.press(press(Key.Tab))
+    assert_eq(d.line(1), "    ", "Tab is two spaces")
+    e.press(typed("x"))
+    assert(d.caret() == Pos(1, 5))
+    assert(e.press(press(Key.Escape)) == Outcome.Ignored)
+    assert(e.press(shortcut(Key.Typed("q"))) == Outcome.Ignored, "a shortcut the editor does not know")
+end the_shortcut_table
+
+@test
+private page_keys_move_by_the_rows_shown()
+    var text = "0"
+
+    for i in 1..<40
+        text = text + s"\n${i}"
+
+    val d = document(text)
+    val e = code_editor(d, 1)
+
+    framed(e, Rect(0, 0, 300, 160))
+    e.press(press(Key.PageDown))
+    assert(d.caret() == Pos(10, 0), "ten rows of sixteen in 160")
+    framed(e, Rect(0, 0, 300, 160))
+    assert_eq(e.first_row(), 1, "the caret on the eleventh row scrolls one")
+    e.press(press(Key.PageUp, shift = true))
+    assert(d.caret() == Pos(0, 0))
+    assert_eq(d.selected(), "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n")
+end page_keys_move_by_the_rows_shown
+
+// **Only the focused editor takes the canvas's keys**, and the clipboard keys reach `on_clipboard`.
+@test
+private keys_reach_the_focused_editor_through_the_canvas()
+    val d = document("hello")
+    val told = signal("")
+    val e = code_editor(d, 3, on_clipboard = o -> o match
+        Outcome.Copy(t) -> told.set("copy " + t)
+        _ -> told.set("other"))
+    val r = Rect(0, 0, 300, 64)
+    var c = recorder()
+
+    c.key(typed("x"))
+    e.paint(&c, r)
+    assert_eq(d.text(), "hello", "not focused")
+
+    c.keys_done()
+    c.point(80, 5, true)
+    e.paint(&c, r)
+    c.keys_done()
+    c.point(80, 5, false)
+    assert_eq(c.focus(), 3)
+    assert(d.caret() == Pos(0, 5), "a press past the end lands at the end")
+
+    c.key(typed("!"))
+    c.key(shortcut(Key.Typed("a")))
+    c.key(shortcut(Key.Typed("c")))
+    e.paint(&c, r)
+    assert_eq(d.text(), "hello!")
+    assert_eq(told.read(), "copy hello!")
+end keys_reach_the_focused_editor_through_the_canvas
+
+@test
+private reveal_line_and_select_range_scroll_and_follow()
+    var text = "r0"
+
+    for i in 1..<100
+        text = text + s"\nr${i}"
+
+    val d = document(text)
+    val e = code_editor(d, 1)
+    val r = Rect(0, 0, 300, 80)
+
+    framed(e, r)
+    e.reveal_line(50)
+    assert_eq(e.first_row(), 46, "the row lands at the bottom of five")
+    assert(d.caret() == Pos(0, 0), "the caret did not move")
+    e.reveal_line(10)
+    assert_eq(e.first_row(), 10, "and at the top going up")
+
+    e.select_range(Pos(90, 0), Pos(90, 3))
+    var c = framed(e, r)
+
+    assert_eq(e.first_row(), 86)
+    assert(c.dump().contains("'r90'"), s"the selection is on screen:\n${c.dump()}")
+    assert(!c.dump().contains("'r85'"), "only the rows shown are drawn")
+
+    assert(e.find_next("r7"))
+    assert(d.caret() == Pos(7, 2), "wrapped to the top")
+    framed(e, r)
+    assert_eq(e.first_row(), 7)
+end reveal_line_and_select_range_scroll_and_follow
+
+// ## Highlighting
+
+// `tests/syntax.avin`'s comment case against the toy: a comment opened on one row colours the rows
+// below, and taking it away, undoing and redoing all show.
+@test
+private a_multiline_comment_follows_edits_undo_redo_and_scrolling()
+    val d = document("/*\nval\n*/")
+    val e = code_editor(d, 1, highlighter = toy(signal(0)))
+    val r = Rect(0, 0, 400, 64)
+
+    assert(painted(&framed(e, r), "val", COMMENT))
+
+    d.select_range(Pos(0, 0), Pos(0, 2))
+    d.insert("")
+    assert(painted(&framed(e, r), "val", KEYWORD))
+
+    d.undo()
+    assert(painted(&framed(e, r), "val", COMMENT))
+    d.redo()
+    assert(painted(&framed(e, r), "val", KEYWORD))
+    d.undo()
+    e.scroll_by(1, 0)
+    assert(painted(&framed(e, r), "val", COMMENT))
+end a_multiline_comment_follows_edits_undo_redo_and_scrolling
+
+@test
+private the_plain_highlighter_colours_nothing_and_a_clipped_run_keeps_its_colour()
+    val h = plain_highlighter()
+    val out = h.highlight("val x = 1", h.initial())
+
+    assert_eq(out.spans.len(), 0usize)
+    assert_eq(out.state, h.initial())
+    assert(plain(&framed(code_editor(document("val x = 1"), 1), Rect(0, 0, 400, 32)), "val x = 1"))
+
+    val e = code_editor(document("val answer"), 1, highlighter = toy(signal(0)))
+
+    e.scroll_by(0, 1)
+
+    val c = framed(e, Rect(0, 0, 400, 32))
+
+    assert(painted(&c, "al", KEYWORD), s"cut to its last two letters:\n${c.dump()}")
+    assert(plain(&c, " answer"))
+end the_plain_highlighter_colours_nothing_and_a_clipped_run_keeps_its_colour
+
+// **An edit that leaves its row's state as it was stops after that row.**
+@test
+private an_edit_inside_a_row_rehighlights_that_row_alone()
+    var text = "val a"
+
+    for i in 1..<50
+        text = text + "\nval a"
+
+    val calls = signal(0)
+    val d = document(text)
+    val e = code_editor(d, 1, highlighter = toy(calls))
+
+    e.spans(49)
+    assert_eq(calls.read(), 50)
+
+    d.go(10, 5)
+    d.insert("b")
+    calls.set(0)
+    e.spans(49)
+    assert_eq(calls.read(), 1, "row 10 only")
+
+    d.go(20, 0)
+    d.insert("x\ny")
+    calls.set(0)
+    e.spans(49)
+    assert_eq(calls.read(), 2, "the two rows the break made")
+    assert_eq(d.line_count(), 51)
+    assert(e.spans(50) == e.spans(49), "rows below kept their colours after the shift")
+
+    d.undo()
+    calls.set(0)
+    e.spans(49)
+    assert_eq(calls.read(), 1, "undone to one row again")
+end an_edit_inside_a_row_rehighlights_that_row_alone
+
+// **An edit that changes its row's state runs on until a row's state matches again**, and no further
+// than the row asked for.
+@test
+private an_opened_comment_runs_to_the_end_but_only_as_far_as_asked()
+    var text = "val a"
+
+    for i in 1..<50
+        text = text + "\nval a"
+
+    val calls = signal(0)
+    val d = document(text)
+    val e = code_editor(d, 1, highlighter = toy(calls))
+
+    e.spans(49)
+    d.go(0, 0)
+    d.insert("/*")
+    calls.set(0)
+    e.spans(5)
+    assert_eq(calls.read(), 6, "lazily: rows 0 to 5")
+    e.spans(49)
+    assert_eq(calls.read(), 50, "and the rest when asked")
+    assert(e.spans(49)[0] == Span(0, 5, COMMENT))
+
+    d.go(30, 0)
+    d.insert("*/")
+    calls.set(0)
+    e.spans(49)
+    assert_eq(calls.read(), 20, "from the closing row to the end")
+    assert(e.spans(31)[0] == Span(0, 3, KEYWORD))
+
+    d.go(40, 5)
+    d.insert(" /* x */")
+    calls.set(0)
+    e.spans(49)
+    assert_eq(calls.read(), 1, "a comment opened and closed on one row stops at once")
+end an_opened_comment_runs_to_the_end_but_only_as_far_as_asked
+
+// A frame shows only the rows it has room for, and highlights no further down than them.
+@test
+private a_frame_highlights_and_draws_only_the_rows_shown()
+    var text = "val 0"
+
+    for i in 1..<1000
+        text = text + s"\nval ${i}"
+
+    val calls = signal(0)
+    val e = code_editor(document(text), 1, highlighter = toy(calls))
+    val c = framed(e, Rect(0, 0, 400, 80))
+
+    assert_eq(calls.read(), 6, "five rows and the part of one")
+    assert(c.dump().contains("' 4'"))
+    assert(!c.dump().contains("' 6'"))
+
+    e.scroll_by(500, 0)
+    calls.set(0)
+    framed(e, Rect(0, 0, 400, 80))
+    assert_eq(calls.read(), 500, "everything above the rows shown sets their state")
+end a_frame_highlights_and_draws_only_the_rows_shown

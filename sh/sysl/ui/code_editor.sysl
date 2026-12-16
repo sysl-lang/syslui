@@ -1,0 +1,560 @@
+module sh.sysl.ui
+
+import sysl.buf.{Buf, buf}
+
+// A code editor: a `Document` drawn in a grid of cells, with line numbers, and highlighted.
+//
+// **Unlike a field, it remembers things between frames** -- how far it is scrolled, and each row's
+// colours -- because those are what make a large file cheap: only the rows on screen are drawn, and
+// a row is highlighted again only when it, or the state the row above leaves, has changed. The text
+// and the selection are the document's, so an application holds a `&Document` and edits it directly
+// (an open, a find, a go-to-line) and the editor follows on its next frame.
+//
+// **The grid is the width of an `M`**, and every character takes one cell of it and a tab
+// `TAB_WIDTH`. That is right in a monospaced face, which is what an application gives a code editor;
+// in any other, the letters drift from the caret.
+//
+// **Highlighting is incremental and lazy.** Each row keeps the state it was highlighted from and the
+// state it left. An edit marks its own rows stale; a frame highlights the stale rows down to the last
+// one it shows, and a row whose new leaving state differs from what the row below was highlighted
+// from marks that row stale too. So an edit inside a line stops after one row, and opening a block
+// comment runs down to the bottom of the screen and no further -- the rest waits until it is shown.
+
+// How wide the caret is drawn.
+private const EDITOR_CARET_W: int = 2
+
+// Which grabbable thing the editor's selection drag is.
+private const EDITOR_SLOT: int = 12
+
+// How far a line number is mixed toward the ground, on every row but the caret's.
+private const NUMBER_DIM: int = 55
+
+// What a key did that the application has a part in.
+//
+// **The clipboard is the application's**, as `key.sysl` says, so the editor answers what was asked
+// for: `Copy` and `Cut` carry the text (a cut has already taken it out, as one undo step), and `Paste`
+// asks for the clipboard to be handed to `paste`. `Ignored` is a key that is not an editor's --
+// Escape, a function key, a shortcut it does not know.
+enum Outcome derives Eq
+    Handled
+    Ignored
+    Copy(text: string)
+    Cut(text: string)
+    Paste
+
+// One row's colours and the states either side of them.
+private struct Shade
+    fresh: bool
+    before: int
+    after: int
+    spans: Buf[Span]
+
+struct Editor
+    doc: &Document
+
+    // The keyboard is routed by this, as a field's is.
+    id: int
+
+    // What `measure` answers: `width` points by `rows` lines. It takes more where it is flexed.
+    width: int
+    rows: int
+
+    private hl: &LineHighlighter
+    private on_clipboard: &Fn(Outcome) -> unit
+
+    // The first row and the first display column shown.
+    private first: int
+    private left: int
+
+    // Bring the caret into view on the next frame.
+    private follow: bool
+
+    // A wheel turn smaller than a line, kept until it adds up to one.
+    private wheel_y: int
+    private wheel_x: int
+
+    // The geometry the last frame drew with, which is what a point is read back through.
+    private shown: int
+    private cols: int
+    private cell: int
+    private pitch: int
+    private text_x: int
+    private top_y: int
+
+    private shades: Buf[Shade]
+    private stale_from: int
+    private synced: int
+
+    // Where the caret is shown: brought into view on the next frame.
+    reveal(*self) = self.follow = true
+
+    // Row `row` scrolled into view, the caret left where it is.
+    reveal_line(*self, row: int)
+        val n = self.doc.line_count()
+        val r = if row < 0 then 0 elif row >= n then n - 1 else row
+
+        if r < self.first then self.first = r
+        elif r >= self.first + self.shown then self.first = r - self.shown + 1
+
+        self.follow = false
+    end reveal_line
+
+    // `a` to `b` selected and the caret, at `b`, brought into view: a find's result, a go-to-line.
+    select_range(*self, a: Pos, b: Pos)
+        self.doc.select_range(a, b)
+        self.follow = true
+
+    // Scrolled by `rows` down and `cols` right, bounded by the text. The caret is not followed until
+    // it next moves.
+    scroll_by(*self, rows: int, cols: int)
+        val n = self.doc.line_count()
+        val f = self.first + rows
+        val l = self.left + cols
+
+        self.first = if f < 0 then 0 elif f >= n then n - 1 else f
+        self.left = if l < 0 then 0 else l
+        self.follow = false
+    end scroll_by
+
+    first_row(self) -> int = self.first
+    first_column(self) -> int = self.left
+
+    // `text` put in place of the selection: what to do with the clipboard after a `Paste`.
+    paste(*self, text: string)
+        self.doc.insert(text)
+        self.follow = true
+
+    // The next `query` after the caret selected and shown. Whether there was one.
+    find_next(*self, query: string) -> bool
+        val found = self.doc.find_next(query)
+
+        if found then self.follow = true
+        found
+    end find_next
+
+    // Where a point lands in the text, through the geometry the last frame was drawn with: above the
+    // first row is the first row, below the last the last, and a column lands on the nearer side of
+    // the character under it.
+    pos_at(self, x: int, y: int) -> Pos
+        val n = self.doc.line_count()
+        val dy = y - self.top_y
+        val down = if dy < 0 then 0 else dy / self.pitch
+        val want = self.first + down
+        val r = if want >= n then n - 1 else want
+        val dx = x - self.text_x
+        val col = if dx < 0 then self.left else self.left + (dx + self.cell / 2) / self.cell
+
+        Pos(r, column_for(self.doc.line(r), col))
+    end pos_at
+
+    // What one key does. **The shortcut key and an arrow go to a line's or the text's ends**, the
+    // shortcut key and a letter is one of `A C X V Z`, `Shift` extends, and `Alt` or `Ctrl` with a
+    // left or right arrow moves by words. Tab is two spaces and Enter keeps the indentation of the
+    // line it splits.
+    press(*self, p: Press) -> Outcome
+        val d = self.doc
+        val at = d.caret()
+
+        self.follow = true
+
+        // **The arrows ask for ⌘ itself rather than the shortcut key**, because off a Mac the shortcut
+        // key is Ctrl, and Ctrl with an arrow is a move by words there.
+        if p.cmd
+            val bounded = p.key match
+                Key.Left -> self.moved(() -> d.go(at.row, 0, p.shift))
+                Key.Right -> self.moved(() -> d.go(at.row, LINE_END, p.shift))
+                Key.Up -> self.moved(() -> d.go(0, 0, p.shift))
+                Key.Down -> self.moved(() -> d.go(LINE_END, LINE_END, p.shift))
+                _ -> Outcome.Ignored
+
+            if bounded != Outcome.Ignored then return bounded
+
+        if p.command
+            val o = p.key match
+                Key.Typed(t) -> self.shortcut(t.to_lower(), p.shift)
+                Key.Home -> self.moved(() -> d.go(0, 0, p.shift))
+                Key.End -> self.moved(() -> d.go(LINE_END, LINE_END, p.shift))
+                _ -> Outcome.Ignored
+
+            if o != Outcome.Ignored then return o
+
+        p.key match
+            Key.Typed(t) -> if p.cmd || p.command then Outcome.Ignored else self.moved(() -> d.insert(t))
+            Key.Left -> self.moved(() -> d.horizontal(-1, p.shift, p.by_word))
+            Key.Right -> self.moved(() -> d.horizontal(1, p.shift, p.by_word))
+            Key.Up -> self.moved(() -> d.vertical(-1, p.shift))
+            Key.Down -> self.moved(() -> d.vertical(1, p.shift))
+            Key.PageUp -> self.moved(() -> d.vertical(-self.shown, p.shift))
+            Key.PageDown -> self.moved(() -> d.vertical(self.shown, p.shift))
+            Key.Home -> self.moved(() -> d.go(at.row, 0, p.shift))
+            Key.End -> self.moved(() -> d.go(at.row, LINE_END, p.shift))
+            Key.Backspace -> self.moved(() -> d.erase(-1))
+            Key.Delete -> self.moved(() -> d.erase(1))
+            Key.Tab -> self.moved(() -> d.insert("  "))
+            Key.Enter -> self.moved(() -> d.insert("\n" + indentation(d.line(at.row), at.col)))
+            _ -> Outcome.Ignored
+    end press
+
+    // Row `row`'s colours, highlighting down to it first if it is stale.
+    spans(*self, row: int) -> Buf[Span]
+        self.sync()
+        self.shade_through(row)
+        self.shades[usize(row)].spans
+    end spans
+
+    // ## Keys
+
+    private moved(*self, f: &Fn() -> unit) -> Outcome
+        f()
+        Outcome.Handled
+
+    private shortcut(*self, t: string, shift: bool) -> Outcome
+        val d = self.doc
+
+        if t == "a" then return self.moved(() -> d.select_all())
+        if t == "z" then return self.moved(() -> if shift then d.redo() else d.undo())
+        if t == "v" then return Outcome.Paste
+
+        if t == "c" || t == "x"
+            val s = d.selected()
+
+            if s.len == 0 then return Outcome.Handled
+            if t == "c" then return Outcome.Copy(s)
+
+            d.insert("")
+            return Outcome.Cut(s)
+
+        Outcome.Ignored
+    end shortcut
+
+    // ## Highlighting
+
+    // The row records brought up to the document's rows: each change since the last look spliced in,
+    // its rows stale. A document that has forgotten that far back starts every row again.
+    private sync(*self)
+        val d = self.doc
+
+        if d.stamp() != self.synced
+            if d.remembers(self.synced)
+                for c in d.changes_since(self.synced).view()
+                    var made: Buf[Shade] = buf()
+
+                    for _ in 0..<c.added
+                        made.push(stale_shade())
+
+                    val have = int(self.shades.len())
+
+                    if c.at < have
+                        val gone = if c.at + c.removed > have then have - c.at else c.removed
+
+                        self.shades = spliced(self.shades, usize(c.at), usize(gone), made.view())
+
+                    if c.at < self.stale_from then self.stale_from = c.at
+            else
+                self.shades = buf()
+                self.stale_from = 0
+
+            self.synced = d.stamp()
+
+        val n = d.line_count()
+
+        while int(self.shades.len()) < n
+            self.shades.push(stale_shade())
+
+        if int(self.shades.len()) > n then self.shades.truncate(usize(n))
+        if self.stale_from > n then self.stale_from = n
+    end sync
+
+    // Every stale row from the first down to `last` highlighted again.
+    private shade_through(*self, last: int)
+        val n = int(self.shades.len())
+        val stop = if last >= n then n - 1 else last
+        var k = self.stale_from
+
+        while k <= stop
+            if !self.shades[usize(k)].fresh
+                val from = if k == 0 then self.hl.initial() else self.shades[usize(k - 1)].after
+                val h = self.hl.highlight(self.doc.line(k), from)
+
+                self.shades.set(usize(k), Shade(true, from, h.state, h.spans))
+
+                // **The row below was highlighted from what this one used to leave.** If that has
+                // changed, so may it; if not, it -- and everything under it -- still stands.
+                if k + 1 < n
+                    val below = self.shades[usize(k + 1)]
+
+                    if below.fresh && below.before != h.state
+                        self.shades.set(usize(k + 1), Shade(false, below.before, below.after, below.spans))
+
+            k += 1
+
+        if k > self.stale_from then self.stale_from = k
+    end shade_through
+
+    // ## A frame
+
+    private frame(*self, c: *Canvas, r: Rect)
+        if c.tapped(r) then c.take_focus(self.id)
+
+        val mine = c.focus() == self.id
+        val look = c.theme()
+        val d = self.doc
+        val m = c.text_size("M")
+
+        self.cell = if m.w < 1 then 1 else m.w
+        self.pitch = if m.h < 1 then 1 else m.h
+
+        val gutter = (digits(d.line_count()) + 2) * self.cell
+        val inner = Rect(r.x + gutter, r.y, r.w - gutter, r.h)
+
+        self.shown = if r.h / self.pitch < 1 then 1 else r.h / self.pitch
+        self.cols = if inner.w / self.cell < 2 then 1 else inner.w / self.cell - 1
+        self.text_x = inner.x
+        self.top_y = r.y
+
+        self.pointer(c, inner, mine)
+        self.wheel(c, r)
+        self.keep_in_view()
+        self.sync()
+
+        val n = d.line_count()
+        val last = if self.first + self.shown >= n then n - 1 else self.first + self.shown
+
+        self.shade_through(last)
+
+        c.clip(r)
+        c.fill(r, look.ground)
+        self.gutter(c, r, gutter, last)
+        c.clip(inner)
+
+        for row in self.first..last + 1
+            self.row(c, row, r.y + (row - self.first) * self.pitch, mine)
+
+        c.unclip()
+        self.scrollbar(c, r)
+        c.unclip()
+        c.hit(r, () -> ())
+    end frame
+
+    // A drag selects from where it began; a tap places the caret, extending with shift held; and the
+    // focused editor's keys are applied.
+    private pointer(*self, c: *Canvas, inner: Rect, mine: bool)
+        val d = self.doc
+
+        if c.grab(inner, EDITOR_SLOT)
+            val (ox, oy) = c.press_origin()
+            val (px, py) = c.pointer()
+            val to = self.pos_at(px, py)
+
+            if c.modifiers().shift then d.go(to.row, to.col, true)
+            else d.select_range(self.pos_at(ox, oy), to)
+
+            self.follow = true
+        elif c.tapped(inner)
+            val (tx, ty) = c.tap_point()
+            val to = self.pos_at(tx, ty)
+
+            d.go(to.row, to.col, c.modifiers().shift)
+            self.follow = true
+        elif mine
+            for p in c.keys()
+                val o = self.press(p)
+
+                o match
+                    Outcome.Copy(_) -> (self.on_clipboard)(o)
+                    Outcome.Cut(_) -> (self.on_clipboard)(o)
+                    Outcome.Paste -> (self.on_clipboard)(o)
+                    _ -> ()
+    end pointer
+
+    // The wheel, turned in points, scrolls by whole rows and cells.
+    private wheel(*self, c: *Canvas, r: Rect)
+        val (wx, wy) = c.wheel(r)
+
+        if wx == 0 && wy == 0 then return
+
+        self.wheel_y -= wy
+        self.wheel_x -= wx
+
+        val rows = self.wheel_y / self.pitch
+        val cols = self.wheel_x / self.cell
+
+        self.wheel_y -= rows * self.pitch
+        self.wheel_x -= cols * self.cell
+
+        if rows != 0 || cols != 0 then self.scroll_by(rows, cols)
+    end wheel
+
+    // The caret brought into the rows and columns shown, if it moved since the last frame.
+    private keep_in_view(*self)
+        val n = self.doc.line_count()
+
+        if self.first >= n then self.first = n - 1
+        if !self.follow then return
+
+        val p = self.doc.caret()
+        val cur = display_column(self.doc.line(p.row), p.col)
+
+        if p.row < self.first then self.first = p.row
+        if p.row >= self.first + self.shown then self.first = p.row - self.shown + 1
+        if cur < self.left then self.left = cur
+        if cur >= self.left + self.cols then self.left = cur - self.cols + 1
+
+        self.follow = false
+    end keep_in_view
+
+    // The line numbers, right-aligned a cell short of the text, the caret's row's in full ink.
+    private gutter(*self, c: *Canvas, r: Rect, gutter: int, last: int)
+        val look = c.theme()
+        val at = self.doc.caret().row
+
+        for row in self.first..last + 1
+            val y = r.y + (row - self.first) * self.pitch
+            val num = s"${row + 1}"
+            val w = int(num.len) * self.cell
+
+            if row == at then c.fill(Rect(r.x, y, r.w, self.pitch), look.alt)
+
+            c.ink(if row == at then look.ink else mix(look.ink, look.ground, NUMBER_DIM))
+            c.text(Rect(r.x + gutter - self.cell - w, y, w, self.pitch), num)
+            c.unink()
+    end gutter
+
+    // One row: its share of the selection, its runs of colour, and the caret if it is here.
+    private row(*self, c: *Canvas, row: int, y: int, mine: bool)
+        val look = c.theme()
+        val d = self.doc
+        val s = d.line(row)
+        val a = d.sel_start()
+        val b = d.sel_end()
+
+        if a != b && row >= a.row && row <= b.row
+            val lo = if row == a.row then display_column(s, a.col) else 0
+            val hi = if row == b.row then display_column(s, b.col) else display_column(s, int(s.len)) + 1
+
+            c.fill(Rect(self.text_x + (lo - self.left) * self.cell, y, (hi - lo) * self.cell, self.pitch),
+                   look.selection)
+
+        var at = 0
+
+        for sp in self.shades[usize(row)].spans.view()
+            val from = if sp.from < at then at elif sp.from > int(s.len) then int(s.len) else sp.from
+            val to = if sp.to > int(s.len) then int(s.len) else sp.to
+
+            if to > from
+                if from > at then self.run(c, s, at, from, y, None)
+                self.run(c, s, from, to, y, Some(sp.color))
+                at = to
+
+        if at < int(s.len) then self.run(c, s, at, int(s.len), y, None)
+
+        if mine && row == d.caret().row
+            val x = self.text_x + (display_column(s, d.caret().col) - self.left) * self.cell
+
+            c.fill(Rect(x, y, EDITOR_CARET_W, self.pitch), look.ink)
+    end row
+
+    // Bytes `from` to `to` of `s`, tabs shown as spaces, cut to the columns on screen. A run of only
+    // blanks draws nothing.
+    private run(*self, c: *Canvas, s: string, from: int, to: int, y: int, color: Option[u32])
+        val x0 = display_column(s, from)
+        val shown = s[usize(from)..<usize(to)].replace_all("\t", "    ")
+        val w = display_column(s, to) - x0
+        val skip = if self.left > x0 then self.left - x0 else 0
+        val room = self.left + self.cols + 1 - x0 - skip
+
+        if skip >= w || room <= 0 then return
+
+        val n = if w - skip > room then room else w - skip
+        val part = cells(shown, skip, n)
+
+        if part.trim().len == 0 then return
+
+        val at = Rect(self.text_x + (x0 + skip - self.left) * self.cell, y, n * self.cell, self.pitch)
+
+        color match
+            Some(k) ->
+                c.ink(k)
+                c.text(at, part)
+                c.unink()
+            None -> c.text(at, part)
+    end run
+
+    // Where the rows shown sit in the whole text, when there is more of it than fits.
+    private scrollbar(*self, c: *Canvas, r: Rect)
+        val n = self.doc.line_count()
+
+        if n <= self.shown then return
+
+        val top = r.y + int(i64(r.h) * i64(self.first) / i64(n))
+        val h = 6 + int(i64(r.h) * i64(self.shown) / i64(n))
+
+        c.fill(Rect(r.right() - 6, top, 4, h), c.theme().edge)
+    end scrollbar
+end Editor
+
+impl View for Editor
+    measure(&self, c: *Canvas, avail: Size) -> Size
+        val h = c.text_size("M").h
+
+        Size(self.width, self.rows * (if h < 1 then 1 else h))
+
+    weight(&self) -> int = 1
+
+    paint(&self, c: *Canvas, r: Rect) = self.frame(c, r)
+
+// A code editor over `doc`.
+//
+// **`id` routes the keyboard** and must be unique among a window's editable views, as a field's must.
+// `highlighter` colours the rows; the default colours none. `on_clipboard` is told every `Copy`,
+// `Cut` and `Paste` a key asked for, and is where an application reaches its clipboard.
+code_editor(doc: &Document, id: int, width: int = 640, rows: int = 24,
+            highlighter: &LineHighlighter = plain_highlighter(),
+            on_clipboard: &Fn(Outcome) -> unit = o -> ()) -> &Editor =
+    Editor(doc, id, width, rows, highlighter, on_clipboard, 0, 0, true, 0, 0, rows, 1, 8, 16, 0, 0,
+           buf(), 0, doc.stamp())
+
+// ## Helpers
+
+private stale_shade() -> Shade = Shade(false, 0, 0, buf())
+
+// How many digits `n` is written with, and never fewer than three, so a short file's numbers do not
+// shift the text when it grows past nine lines.
+private digits(n: int) -> int
+    var k = 1
+    var v = n
+
+    while v >= 10
+        v /= 10
+        k += 1
+
+    if k < 3 then 3 else k
+end digits
+
+// The blanks `s` starts with, up to byte `col`: what Enter carries to the new line.
+private indentation(s: string, col: int) -> string
+    val b = s.bytes
+    var i = 0usize
+
+    while i < usize(col) && i < b.len && (b[i] == u8(' ') || b[i] == u8('\t'))
+        i += 1
+
+    s[..<i]
+end indentation
+
+// `n` characters of `s` after the first `skip`.
+private cells(s: string, skip: int, n: int) -> string
+    val b = s.bytes
+    var i = 0usize
+    var k = 0
+    var lo = 0usize
+
+    while i < b.len
+        if starts_char(b, i)
+            if k == skip then lo = i
+            if k == skip + n then return s[lo..<i]
+            k += 1
+        i += 1
+
+    if k <= skip then "" else s[lo..]
+end cells

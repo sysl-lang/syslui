@@ -123,7 +123,11 @@ private moved(s: string, sel: Selection, to: usize, shift: bool) -> Edited =
 // **A continuation byte is one whose top two bits are `10`**, so a boundary is every byte that is
 // not one. That is the whole of UTF-8 that this file needs to know, it is a single pass, and it
 // answers every question below with an index rather than with arithmetic on offsets.
-private boundaries(s: string) -> Buf[usize]
+//
+// **This and the steps below are module-wide** because `document.sysl` moves a caret within one of
+// its rows by exactly these rules: an editor's row is an area's line, and a second copy of the walk
+// would be a second place for a character to be cut in half.
+private[ui] boundaries(s: string) -> Buf[usize]
     var bs: Buf[usize] = buf()
     val b = s.bytes
 
@@ -135,7 +139,7 @@ private boundaries(s: string) -> Buf[usize]
 end boundaries
 
 // Which boundary `at` is, or the one before it if a stale offset has landed inside a character.
-private slot(bs: []const usize, at: usize) -> usize
+private[ui] slot(bs: []const usize, at: usize) -> usize
     var i = 0usize
 
     while i + 1 < bs.len && bs[i + 1] <= at
@@ -145,13 +149,13 @@ private slot(bs: []const usize, at: usize) -> usize
 end slot
 
 // The boundary before `at`, and the one after it. Both stop at the ends rather than wrapping.
-private step_left(s: string, bs: []const usize, at: usize) -> usize
+private[ui] step_left(s: string, bs: []const usize, at: usize) -> usize
     val i = slot(bs, at)
 
     if i == 0 then 0usize else bs[i - 1]
 end step_left
 
-private step_right(s: string, bs: []const usize, at: usize) -> usize
+private[ui] step_right(s: string, bs: []const usize, at: usize) -> usize
     val i = slot(bs, at)
 
     if i + 1 >= bs.len then s.len else bs[i + 1]
@@ -171,7 +175,7 @@ private blank(s: string, bs: []const usize, k: usize) -> bool
 end blank
 
 // The start of the word to the left: back over any spaces, then back over the word itself.
-private word_left(s: string, bs: []const usize, at: usize) -> usize
+private[ui] word_left(s: string, bs: []const usize, at: usize) -> usize
     var i = slot(bs, at)
 
     while i > 0 && blank(s, bs, i - 1)
@@ -184,7 +188,7 @@ private word_left(s: string, bs: []const usize, at: usize) -> usize
 end word_left
 
 // And the end of the word to the right, which is the same walk the other way.
-private word_right(s: string, bs: []const usize, at: usize) -> usize
+private[ui] word_right(s: string, bs: []const usize, at: usize) -> usize
     val last = bs.len - 1
     var i = slot(bs, at)
 

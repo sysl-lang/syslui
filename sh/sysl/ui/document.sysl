@@ -1,0 +1,407 @@
+module sh.sysl.ui
+
+import sysl.buf.{Buf, buf}
+
+// A text held as rows, for a code editor: a selection, undo and redo, and whether it is saved.
+//
+// **Rows rather than one string**, because an editor's every question is about a line -- which one
+// the caret is on, which ones are on screen, which one an edit began at -- and a file of a hundred
+// thousand lines must not be copied to insert a letter. An edit replaces a run of rows and nothing
+// else.
+//
+// **A column is a byte offset into its row and always lands on a character boundary**, which is
+// `edit.sysl`'s choice for the same reason: a row is indexed and sliced by bytes. Moving within a
+// row is that file's walk, shared rather than copied. Where a column is *shown* -- a tab is four
+// cells -- is a display column, which only `display_column` and `column_for` know about.
+//
+// **Line endings are kept, not normalised away.** A row never holds a `\n` or the `\r` before one;
+// the text is read back with the ending its first line break used, so a CRLF file saves as CRLF and
+// an LF file as LF. A file mixing the two saves uniformly in the first one's.
+
+// How many cells a tab is shown as.
+const TAB_WIDTH: int = 4
+
+// How many edits `undo` can walk back.
+const UNDO_DEPTH: int = 200
+
+// A column past the end of any row, which `go` lands at the row's end.
+const LINE_END: int = 0x7fffffff
+
+// Where something is: a row, and a byte offset into it.
+struct Pos derives Eq
+    row: int
+    col: int
+
+    // Whether this comes before `o` in the text.
+    before(self, o: Pos) -> bool = self.row < o.row || (self.row == o.row && self.col < o.col)
+
+// One edit, as what it took away: the rows that were at `at` before `count` rows replaced them,
+// and the selection and version before. **Undo and redo are the same swap**, each handing back the
+// step that reverses it.
+private struct Step
+    at: int
+    rows: Buf[string]
+    count: int
+    caret: Pos
+    anchor: Pos
+    id: int
+end Step
+
+// What changed, for a view that keeps something per row: `removed` rows at `at` became `added`.
+private[ui] struct Change
+    stamp: int
+    at: int
+    removed: int
+    added: int
+
+// How many changes a document remembers for a view that has not looked for a while. A view further
+// behind than this starts again from the top, which is a cost and never a wrong answer.
+private const CHANGES_KEPT: int = 256
+
+struct Document
+    private rows: Buf[string]
+    private crlf: bool
+    private point: Pos
+    private mark: Pos
+
+    // The display column a vertical move aims for, kept across short rows.
+    private goal: int
+
+    // Which text this is, by edit: `serial` counts every edit ever made, and undo puts the earlier
+    // `version` back, which is how a document undone to where it was saved is clean again.
+    private version: int
+    private serial: int
+    private saved: int
+
+    private past: Buf[Step]
+    private future: Buf[Step]
+    private log: Buf[Change]
+    private stamped: int
+
+    // How many rows there are. Never zero: an empty text is one empty row.
+    line_count(self) -> int = int(self.rows.len())
+
+    // Row `row`, without its line ending.
+    line(self, row: int) -> string = self.rows[usize(row)]
+
+    caret(self) -> Pos = self.point
+    anchor(self) -> Pos = self.mark
+
+    // The two ends of the selection in text order. Equal when nothing is selected.
+    sel_start(self) -> Pos = if self.point.before(self.mark) then self.point else self.mark
+    sel_end(self) -> Pos = if self.point.before(self.mark) then self.mark else self.point
+
+    // Whether there are edits since `mark_saved`, counting an undo back to it as none.
+    dirty(self) -> bool = self.saved != self.version
+
+    // The text as it is now is the one on disk.
+    mark_saved(*self) = self.saved = self.version
+
+    // `"\r\n"` or `"\n"`, whichever the text arrived with.
+    line_ending(self) -> string = if self.crlf then "\r\n" else "\n"
+
+    can_undo(self) -> bool = self.past.len() > 0
+    can_redo(self) -> bool = self.future.len() > 0
+
+    // The whole text, with the ending it arrived with between rows.
+    text(self) -> string = self.rows.join(self.line_ending())
+
+    // What is selected, rows joined by `"\n"` -- what goes on a clipboard.
+    selected(self) -> string
+        val a = self.sel_start()
+        val b = self.sel_end()
+
+        if a == b then return ""
+        if a.row == b.row then return self.line(a.row)[usize(a.col)..<usize(b.col)]
+
+        var out = self.line(a.row)[usize(a.col)..]
+
+        for r in a.row + 1..<b.row
+            out = out + "\n" + self.line(r)
+
+        out + "\n" + self.line(b.row)[..<usize(b.col)]
+    end selected
+
+    // The caret moved to `(row, col)`, both bounded, the column backed onto a character's start.
+    // Without `extend` the selection collapses there.
+    go(*self, row: int, col: int, extend: bool = false)
+        val n = self.line_count()
+        val r = if row < 0 then 0 elif row >= n then n - 1 else row
+        val s = self.line(r)
+        val c = if col <= 0 then 0 elif col >= int(s.len) then int(s.len) else boundary_at(s, col)
+
+        self.point = Pos(r, c)
+        self.goal = display_column(s, c)
+
+        if !extend then self.mark = self.point
+    end go
+
+    // `a` to `b`, the caret at `b`.
+    select_range(*self, a: Pos, b: Pos)
+        self.go(a.row, a.col)
+        self.go(b.row, b.col, true)
+
+    select_all(*self) = self.select_range(Pos(0, 0), Pos(LINE_END, LINE_END))
+
+    // `delta` rows up or down, aiming for the display column the caret last had.
+    vertical(*self, delta: int, extend: bool = false)
+        val wanted = self.goal
+        val n = self.line_count()
+        val want = self.point.row + delta
+        val r = if want < 0 then 0 elif want >= n then n - 1 else want
+
+        self.go(r, column_for(self.line(r), wanted), extend)
+        self.goal = wanted
+    end vertical
+
+    // One character, or with `by_word` one word, left (`delta < 0`) or right, crossing to the next
+    // row at either end. **A selection collapses to its own end first** when not extending, which is
+    // `edit.sysl`'s left-arrow rule.
+    horizontal(*self, delta: int, extend: bool = false, by_word: bool = false)
+        val p = self.point
+        val s = self.line(p.row)
+
+        if !extend && !by_word && p != self.mark
+            val q = if delta < 0 then self.sel_start() else self.sel_end()
+
+            self.go(q.row, q.col)
+        elif delta < 0 && p.col == 0
+            if p.row > 0 then self.go(p.row - 1, LINE_END, extend) else self.go(0, 0, extend)
+        elif delta > 0 && p.col == int(s.len)
+            if p.row + 1 < self.line_count() then self.go(p.row + 1, 0, extend) else self.go(p.row, p.col, extend)
+        else
+            val bs = boundaries(s)
+            val v = bs.view()
+            val at = usize(p.col)
+            val to =
+                if by_word then (if delta < 0 then word_left(s, v, at) else word_right(s, v, at))
+                elif delta < 0 then step_left(s, v, at)
+                else step_right(s, v, at)
+
+            self.go(p.row, int(to), extend)
+    end horizontal
+
+    // The selection replaced by `s`, the caret left after it. `"\r\n"` in `s` is a line break like
+    // `"\n"`. Replacing nothing with nothing is not an edit and leaves no undo step.
+    insert(*self, s: string)
+        val a = self.sel_start()
+        val b = self.sel_end()
+
+        if a == b && s.len == 0 then return
+
+        val pieces = split_rows(s)
+        val left = self.line(a.row)[..<usize(a.col)]
+        val right = self.line(b.row)[usize(b.col)..]
+        val k = pieces.len()
+        var made: Buf[string] = buf()
+
+        if k == 1
+            made.push(left + pieces[0] + right)
+        else
+            made.push(left + pieces[0])
+            for i in 1..<k - 1
+                made.push(pieces[i])
+            made.push(pieces[k - 1] + right)
+
+        self.edit(a.row, b.row - a.row + 1, made)
+
+        val last = pieces[k - 1]
+
+        self.go(a.row + int(k) - 1, if k == 1 then a.col + int(last.len) else int(last.len))
+    end insert
+
+    // Backspace (`direction < 0`) or delete: the selection, or the character beside the caret.
+    erase(*self, direction: int)
+        if self.point == self.mark then self.horizontal(direction, true)
+        self.insert("")
+
+    // The last edit taken back, or nothing when there is none.
+    undo(*self)
+        self.past.pop() match
+            Some(st) -> self.future.push(self.swap(st))
+            None -> ()
+
+    // And put back again.
+    redo(*self)
+        self.future.pop() match
+            Some(st) -> self.past.push(self.swap(st))
+            None -> ()
+
+    // Where `query` next occurs at or after `from`, wrapping past the end to the top and on round to
+    // `from`'s own row. `None` for an empty query or none found. A query holding a line break matches
+    // nothing, since no row holds one.
+    find(self, query: string, from: Pos) -> Option[Pos]
+        if query.len == 0 then return None
+
+        val n = self.line_count()
+        val r0 = if from.row < 0 then 0 elif from.row >= n then n - 1 else from.row
+
+        for step in 0..n + 1
+            val r = (r0 + step) % n
+            val s = self.line(r)
+            val c0 = if step == 0 then from.col else 0
+
+            if c0 >= 0 && c0 <= int(s.len)
+                s.index_of_from(query, usize(c0)) match
+                    Some(i) -> return Some(Pos(r, int(i)))
+                    None -> ()
+
+        None
+    end find
+
+    // The next `query` after the caret selected, the caret at its end. Whether there was one.
+    find_next(*self, query: string) -> bool
+        self.find(query, self.point) match
+            Some(p) ->
+                self.select_range(p, Pos(p.row, p.col + int(query.len)))
+                true
+            None -> false
+    end find_next
+
+    // ## What a view keeps up with
+
+    // How many row changes there have been, ever. A view remembers this and asks `changes_since`.
+    private[ui] stamp(self) -> int = self.stamped
+
+    // Whether the changes after `stamp` are all still remembered.
+    private[ui] remembers(self, stamp: int) -> bool = self.stamped - stamp <= int(self.log.len())
+
+    // The changes after `stamp`, oldest first. Only meaningful where `remembers(stamp)`.
+    private[ui] changes_since(self, stamp: int) -> Buf[Change]
+        var out: Buf[Change] = buf()
+
+        for c in self.log.view()
+            if c.stamp > stamp then out.push(c)
+
+        out
+    end changes_since
+
+    // ## Edits
+
+    // `count` rows at `at` replaced by `made`, as a new undo step.
+    private edit(*self, at: int, count: int, made: Buf[string])
+        var old: Buf[string] = buf()
+
+        old.extend(self.rows.view()[usize(at)..<usize(at + count)])
+        self.past.push(Step(at, old, int(made.len()), self.point, self.mark, self.version))
+
+        if self.past.len() > usize(UNDO_DEPTH) then self.past.remove(0)
+
+        self.future.clear()
+        self.serial += 1
+        self.version = self.serial
+        self.replace(at, count, made.view())
+    end edit
+
+    // The step put into effect, answering the step that takes it back out.
+    private swap(*self, st: Step) -> Step
+        var old: Buf[string] = buf()
+
+        old.extend(self.rows.view()[usize(st.at)..<usize(st.at + st.count)])
+
+        val back = Step(st.at, old, int(st.rows.len()), self.point, self.mark, self.version)
+
+        self.replace(st.at, st.count, st.rows.view())
+        self.point = st.caret
+        self.mark = st.anchor
+        self.goal = display_column(self.line(st.caret.row), st.caret.col)
+        self.version = st.id
+        back
+    end swap
+
+    // The rows themselves, and the record a view reads.
+    private replace(*self, at: int, count: int, made: []const string)
+        self.rows = spliced(self.rows, usize(at), usize(count), made)
+        self.stamped += 1
+        self.log.push(Change(self.stamped, at, count, int(made.len)))
+
+        if self.log.len() > usize(CHANGES_KEPT) then self.log.remove(0)
+    end replace
+end Document
+
+// A document holding `text`, the caret at its start and nothing to undo.
+document(text: string) -> &Document =
+    Document(split_rows(text), crlf_first(text), Pos(0, 0), Pos(0, 0), 0, 0, 0, 0, buf(), buf(), buf(), 0)
+
+// ## Rows and columns
+
+// `s` cut at every `"\n"`, a `"\r"` just before one dropped with it. At least one row.
+private[ui] split_rows(s: string) -> Buf[string]
+    var out: Buf[string] = buf()
+    val b = s.bytes
+    var from = 0usize
+
+    for i in 0..<b.len
+        if b[i] == u8('\n')
+            val stop = if i > from && b[i - 1] == u8('\r') then i - 1 else i
+
+            out.push(s[from..<stop])
+            from = i + 1
+
+    out.push(s[from..])
+    out
+end split_rows
+
+// Whether the first line break in `s` is a CRLF.
+private crlf_first(s: string) -> bool
+    s.index_of_byte(u8('\n')) match
+        Some(i) -> i > 0 && s.bytes[i - 1] == u8('\r')
+        None -> false
+
+// The character boundary at or before byte `col` of `s`.
+private boundary_at(s: string, col: int) -> int
+    val bs = boundaries(s)
+    val v = bs.view()
+
+    int(v[slot(v, usize(col))])
+end boundary_at
+
+// Whether byte `i` of `b` starts a character.
+private[ui] starts_char(b: []const u8, i: usize) -> bool = (b[i] & 0xC0) != 0x80
+
+// Where byte `col` of `s` is shown: a cell a character, `TAB_WIDTH` a tab.
+display_column(s: string, col: int) -> int
+    val b = s.bytes
+    val stop = if col < 0 then 0usize elif usize(col) > b.len then b.len else usize(col)
+    var w = 0
+
+    for i in 0..<stop
+        if starts_char(b, i) then w += if b[i] == u8('\t') then TAB_WIDTH else 1
+
+    w
+end display_column
+
+// The byte column of `s` nearest display column `x`: a click or a vertical move lands on whichever
+// side of a character is closer, the left on a tie.
+column_for(s: string, x: int) -> int
+    val b = s.bytes
+    var at = 0usize
+    var off = 0
+
+    while at < b.len
+        val w = if b[at] == u8('\t') then TAB_WIDTH else 1
+
+        if 2 * off + w > 2 * x then break
+
+        off += w
+        at += 1
+        while at < b.len && !starts_char(b, at)
+            at += 1
+
+    int(at)
+end column_for
+
+// `b` with `removed` elements at `at` replaced by `ins`. **A one-for-one replacement is made in
+// place**, which is what typing is; anything else builds the buffer again.
+private[ui] spliced[T](b: Buf[T], at: usize, removed: usize, ins: []const T) -> Buf[T]
+    if removed == 1 && ins.len == 1
+        b.set(at, ins[0])
+        return b
+
+    var out: Buf[T] = buf()
+
+    out.extend(b.view()[..<at])
+    out.extend(ins)
+    out.extend(b.view()[at + removed..])
+    out
+end spliced

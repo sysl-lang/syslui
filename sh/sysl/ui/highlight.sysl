@@ -1,0 +1,45 @@
+module sh.sysl.ui
+
+import sysl.buf.{Buf, buf}
+
+// What colours a code editor's rows: one row at a time, given the state the row above left.
+//
+// **The state is an `int` the highlighter hands out and the editor only compares**, which is the whole
+// of what an editor needs from it: the state before the first row, the state a row leaves, and
+// whether two states are the same -- because a row re-highlighted after an edit that leaves the same
+// state it left before means no row below it changes. A highlighter whose own state is a structure
+// (a TextMate rule stack) keeps the structures and answers a number for each distinct one, so two
+// equal stacks must answer the same number. An `int` is also what crosses to a binding unchanged.
+//
+// **This package draws no grammar.** It ships the plain highlighter, which colours nothing; a
+// TextMate one lives in a package of its own, so a program that wants an editor does not link a
+// regular expression engine to get one.
+
+// A run of a row drawn in one colour: bytes `from` up to `to`.
+struct Span derives Eq
+    from: int
+    to: int
+    color: u32
+
+// What one row came out as: its coloured runs, in order and not overlapping, and the state after it.
+// A byte no span covers is drawn in the theme's ink.
+struct Highlighted
+    spans: Buf[Span]
+    state: int
+
+trait LineHighlighter
+    // The state before a text's first row.
+    initial(*self) -> int
+
+    // `line`'s runs, highlighted from `state`. `line` holds no line ending.
+    highlight(*self, line: string, state: int) -> Highlighted
+
+// Colours nothing, and so is never in any state but the first.
+struct PlainHighlighter end PlainHighlighter
+
+impl LineHighlighter for PlainHighlighter
+    initial(*self) -> int = 0
+
+    highlight(*self, line: string, state: int) -> Highlighted = Highlighted(buf(), 0)
+
+plain_highlighter() -> &LineHighlighter = PlainHighlighter()
