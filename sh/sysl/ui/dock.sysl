@@ -1,0 +1,470 @@
+module sh.sysl.ui
+
+import sysl.buf.{Buf, buf}
+import sysl.text.parse_int
+
+// ## Docked tool windows
+//
+// An editor-shaped window: a centre that is always there, and around it tool windows on three
+// edges -- left, right and bottom -- each edge showing at most one tool at a time. A tool is
+// registered once under an id that never changes, and then shown, hidden, moved to another edge,
+// cycled round the edges, or maximized over the whole dock.
+//
+//     val tools = dock(signal(260), signal(244), signal(192))
+//
+//     tools.register("project", DockEdge.Left, shown = true).unwrap()
+//     tools.register("structure", DockEdge.Right).unwrap()
+//
+//     docked(tools, editor, id -> if id == "project" then tree else outline)
+//
+// **Two halves, for the same reason as `tabs`.** `Dock` is the arrangement, which lives as long as
+// the application and is changed by its commands; `docked` is the view of it, built with the rest
+// of the tree, and it builds only the tools that can be seen. Every change to a `Dock` moves the
+// write counter (`invalidate`), so the frame loop rebuilds the view on the next frame.
+//
+// **It is made of `split_row` and `split_column`**, so dragging a rule between a tool and the centre,
+// the resize cursor over it, holding the drag however far the pointer goes, the double-click that
+// puts a size back, and what a snapshot sees of the rules are all the splitter's. The application
+// routes nothing: it hands over the events as it does for any view.
+//
+// **The application owns the sizes**, as it does a split's: the left and right widths and the
+// bottom height are `&Signal[int]`s it made, so remembering them is its business, and a size it
+// writes is honoured on the next frame. A size below its minimum is shown at the minimum and left
+// alone.
+//
+// **A window too small for an edge closes that edge for as long as it is too small**: the left is
+// kept while the centre can still have its minimum beside the left's minimum, the right while the
+// same holds with the left counted too, and the bottom while the centre can have its minimum height
+// above it. Nothing is written to the signals, so growing the window brings the tools back at the
+// sizes they had.
+//
+// **Maximizing is transient**: it is not part of the arrangement written out, and showing a tool,
+// or hiding the maximized one, ends it.
+
+// How large a size may be dragged. The rules stop well before it, where the centre reaches its
+// minimum; it is here only because a sized pane needs an upper bound.
+private const DOCK_MAX: int = 100000
+
+// The largest size the text form of an arrangement accepts.
+private const DOCK_TEXT_MAX: int = 100000
+
+// The edge a tool window is docked on.
+enum DockEdge
+    Left
+    Right
+    Bottom
+
+// The edge after `e`, going left, right, bottom and round again.
+next_edge(e: DockEdge) -> DockEdge = e match
+    DockEdge.Left -> DockEdge.Right
+    DockEdge.Right -> DockEdge.Bottom
+    DockEdge.Bottom -> DockEdge.Left
+
+// The word the text form writes for an edge.
+edge_name(e: DockEdge) -> string = e match
+    DockEdge.Left -> "left"
+    DockEdge.Right -> "right"
+    DockEdge.Bottom -> "bottom"
+
+// The edge a word of the text form names, or `None`.
+edge_named(s: string) -> Option[DockEdge] =
+    if s == "left" then Some(DockEdge.Left)
+    elif s == "right" then Some(DockEdge.Right)
+    elif s == "bottom" then Some(DockEdge.Bottom)
+    else None
+
+// Where one tool is, and whether it is shown.
+struct DockPlace
+    id: string
+    edge: DockEdge
+    shown: bool
+
+// Why a text was not an arrangement: the line it went wrong on, counted from 1, and a sentence
+// saying what was expected there.
+struct DockTextError
+    line: int
+    message: string
+
+// A tool window: its id, where it is docked, and whether it is the one shown on that edge.
+private struct DockTool
+    id: string
+    edge: DockEdge
+    shown: bool
+
+// Is `id` usable as a tool's id: something, and no space, tab or line break in it, because the text
+// form separates words with them.
+private id_fault(id: string) -> Option[string]
+    if id.len == 0 then return Some("a tool id must not be empty")
+
+    for b in id.bytes
+        if b == u8(' ') || b == u8('\t') || b == u8('\n') || b == u8('\r')
+            return Some(s"a tool id must not contain white space: '${id}'")
+
+    None
+end id_fault
+
+// The whole arrangement of a dock as a value: the three sizes and where every tool is. It is what
+// an application keeps between runs, through `to_text` and `DockArrangement.parse`.
+//
+// The text form is a version line and then one line for the sizes and one per tool:
+//
+//     dock 1
+//     sizes 260 244 192
+//     tool project left shown
+//     tool structure right hidden
+struct DockArrangement
+    left: int
+    right: int
+    bottom: int
+    places: Buf[DockPlace]
+
+    // The text form, one line each, every line ending in a line break.
+    to_text(self) -> string
+        var out = s"dock 1\nsizes ${self.left} ${self.right} ${self.bottom}\n"
+
+        for p in self.places.view()
+            out += s"tool ${p.id} ${edge_name(p.edge)} ${if p.shown then "shown" else "hidden"}\n"
+
+        out
+    end to_text
+
+    // The arrangement a text holds, or the first line that is wrong with it. Lines may end in a
+    // carriage return and words may be separated by any run of spaces; a blank line anywhere is
+    // refused, except at the very end.
+    //
+    // **Refused**: a missing or unknown version, a missing or second `sizes` line, a size that is
+    // not a whole number from 0 to 100000, a tool line without exactly an id, an edge and `shown`
+    // or `hidden`, an id given twice, two tools shown on one edge, and any other line.
+    parse(text: string) -> Result[&DockArrangement, DockTextError]
+        val lines = text.lines()
+        var n = int(lines.len)
+
+        while n > 0 && lines[n - 1].trim().len == 0
+            n -= 1
+
+        if n == 0 then return Err(DockTextError(1, "an empty text holds no arrangement"))
+
+        val head = lines[0].fields()
+
+        if head.len != 2 || head[0] != "dock"
+            return Err(DockTextError(1, "expected 'dock 1', the version line"))
+
+        if head[1] != "1"
+            return Err(DockTextError(1, s"version '${head[1]}' is not one this reads (only 1)"))
+
+        var sizes: Buf[int] = buf()
+        var places: Buf[DockPlace] = buf()
+
+        for i in 1..<n
+            val at = int(i) + 1
+            val w = lines[i].fields()
+
+            if w.len == 0 then return Err(DockTextError(at, "a blank line inside the arrangement"))
+
+            if w[0] == "sizes"
+                if sizes.len() > 0 then return Err(DockTextError(at, "a second 'sizes' line"))
+
+                if w.len != 4
+                    return Err(DockTextError(at, "expected 'sizes <left> <right> <bottom>'"))
+
+                for k in 1..<4
+                    parse_int(w[k]) match
+                        Ok(v) ->
+                            if v < 0 || v > DOCK_TEXT_MAX
+                                return Err(DockTextError(at, s"size ${v} is not from 0 to ${DOCK_TEXT_MAX}"))
+
+                            sizes.push(v)
+                        Err(_) ->
+                            return Err(DockTextError(at, s"size '${w[k]}' is not a whole number"))
+            elif w[0] == "tool"
+                if w.len != 4
+                    return Err(DockTextError(at, "expected 'tool <id> <left|right|bottom> <shown|hidden>'"))
+
+                val edge = edge_named(w[2])
+
+                if edge.is_none()
+                    return Err(DockTextError(at, s"'${w[2]}' is not an edge (left, right or bottom)"))
+
+                if w[3] != "shown" && w[3] != "hidden"
+                    return Err(DockTextError(at, s"'${w[3]}' is neither 'shown' nor 'hidden'"))
+
+                val e = edge.unwrap()
+                val shown = w[3] == "shown"
+
+                for p in places.view()
+                    if p.id == w[1] then return Err(DockTextError(at, s"tool '${w[1]}' is listed twice"))
+
+                    if shown && p.shown && p.edge == e
+                        return Err(DockTextError(at, s"'${w[1]}' and '${p.id}' are both shown on the ${w[2]} edge"))
+
+                places.push(DockPlace(w[1].copy(), e, shown))
+            else
+                return Err(DockTextError(at, s"'${w[0]}' starts no line of an arrangement"))
+
+        if sizes.len() == 0 then return Err(DockTextError(n + 1, "no 'sizes' line"))
+
+        Ok(DockArrangement(sizes[0], sizes[1], sizes[2], places))
+    end parse
+end DockArrangement
+
+// The arrangement of a dock's tool windows, which outlives any one build of the tree. See `dock`
+// and `docked`.
+struct Dock
+    left: &Signal[int]
+    right: &Signal[int]
+    bottom: &Signal[int]
+
+    // The least a side tool is wide, a bottom tool is high, and the centre is wide and high.
+    side_min: int
+    bottom_min: int
+    center_width: int
+    center_height: int
+
+    // What a double-click on a rule puts each size back to: what its signal held at the start.
+    left_reset: int
+    right_reset: int
+    bottom_reset: int
+
+    private tools: Buf[DockTool]
+    private zoom: Option[string]
+
+    private slot(self, id: string) -> int
+        val v = self.tools.view()
+
+        for i in 0..<v.len
+            if v[i].id == id then return int(i)
+
+        -1
+    end slot
+
+    // Register a tool under `id` on `edge`, shown there if `shown` says so. Refused, changing nothing,
+    // for an id that is empty, holds white space, or is registered already.
+    register(*self, id: string, edge: DockEdge, shown: bool = false) -> Result[unit, string]
+        id_fault(id) match
+            Some(m) -> return Err(m)
+            None -> ()
+
+        if self.slot(id) >= 0 then return Err(s"a tool is already registered as '${id}'")
+
+        self.tools.push(DockTool(id, edge, false))
+
+        if shown then self.show(id) else invalidate()
+
+        Ok(())
+    end register
+
+    // Is a tool registered under `id`?
+    has(self, id: string) -> bool = self.slot(id) >= 0
+
+    // The ids of the tools, in the order they were registered.
+    ids(self) -> Buf[string]
+        var out: Buf[string] = buf()
+
+        for t in self.tools.view()
+            out.push(t.id)
+
+        out
+    end ids
+
+    // Show the tool, hiding whatever its edge was showing. It also ends a maximize. An unknown id
+    // changes nothing.
+    show(*self, id: string)
+        val k = self.slot(id)
+
+        if k < 0 then return
+
+        val e = self.tools[k].edge
+
+        for i in 0..<self.tools.len()
+            if self.tools[i].edge == e
+                self.tools[i] = self.tools[i] with { shown = int(i) == k }
+
+        self.zoom = None
+
+        invalidate()
+    end show
+
+    // Hide the tool, ending the maximize if it was the maximized one.
+    hide(*self, id: string)
+        val k = self.slot(id)
+
+        if k < 0 then return
+
+        self.tools[k] = self.tools[k] with { shown = false }
+
+        if self.zoom == Some(id) then self.zoom = None
+
+        invalidate()
+    end hide
+
+    // Hide the tool if it can be seen, otherwise show it.
+    toggle(*self, id: string) = if self.visible(id) then self.hide(id) else self.show(id)
+
+    // Dock the tool on `edge` and show it there, hiding what that edge was showing.
+    move(*self, id: string, edge: DockEdge)
+        val k = self.slot(id)
+
+        if k < 0 then return
+
+        self.tools[k] = self.tools[k] with { edge = edge }
+
+        self.show(id)
+    end move
+
+    // Move the tool to the next edge round: left, right, bottom, left.
+    cycle(*self, id: string)
+        val k = self.slot(id)
+
+        if k >= 0 then self.move(id, next_edge(self.tools[k].edge))
+    end cycle
+
+    // Show the tool over the whole dock, or, if it is the maximized one already, put it back.
+    maximize(*self, id: string)
+        if self.zoom == Some(id)
+            self.restore()
+        elif self.slot(id) >= 0
+            self.show(id)
+            self.zoom = Some(id)
+
+            invalidate()
+    end maximize
+
+    // End a maximize, putting every tool back where it was.
+    restore(*self)
+        if self.zoom.is_some()
+            self.zoom = None
+
+            invalidate()
+    end restore
+
+    // The id of the maximized tool, if one is.
+    maximized(self) -> Option[string] = self.zoom
+
+    // Can the tool be seen: shown on its edge, and nothing else maximized. A window too small for its
+    // edge does not change the answer.
+    visible(self, id: string) -> bool
+        val k = self.slot(id)
+
+        if k < 0 then return false
+
+        self.tools[k].shown && (self.zoom.is_none() || self.zoom == Some(id))
+    end visible
+
+    // The edge the tool is docked on, or `None` for an unknown id.
+    edge_of(self, id: string) -> Option[DockEdge]
+        val k = self.slot(id)
+
+        if k < 0 then None else Some(self.tools[k].edge)
+    end edge_of
+
+    // The id of the tool shown on `edge`, if any, whether or not something else is maximized.
+    shown_at(self, edge: DockEdge) -> Option[string]
+        for t in self.tools.view()
+            if t.shown && t.edge == edge then return Some(t.id)
+
+        None
+    end shown_at
+
+    // Everything that is kept between runs: the sizes as their signals hold them, and every tool's
+    // edge and whether it is shown. A maximize is not part of it.
+    arrangement(self) -> &DockArrangement
+        var places: Buf[DockPlace] = buf()
+
+        for t in self.tools.view()
+            places.push(DockPlace(t.id, t.edge, t.shown))
+
+        DockArrangement(self.left.read(), self.right.read(), self.bottom.read(), places)
+    end arrangement
+
+    // Take on an arrangement: the sizes are written to their signals, and every tool it lists that is
+    // registered goes to the edge it gives and is shown or hidden as it says. A tool it lists that is
+    // not registered is passed over, and one it does not list keeps its place. It ends a maximize.
+    apply(*self, a: &DockArrangement)
+        self.left.set(a.left)
+        self.right.set(a.right)
+        self.bottom.set(a.bottom)
+
+        for p in a.places.view()
+            val k = self.slot(p.id)
+
+            if k >= 0 then self.tools[k] = self.tools[k] with { edge = p.edge, shown = false }
+
+        for p in a.places.view()
+            if p.shown then self.show(p.id)
+
+        self.zoom = None
+
+        invalidate()
+    end apply
+end Dock
+
+// A dock whose left and right tools are as wide as `left` and `right` hold and whose bottom tool is
+// as high as `bottom` holds. A side tool is never narrower than `side_min`, a bottom tool never lower
+// than `bottom_min`, and the centre is left at least `center_width` by `center_height` -- by a drag,
+// and by a window too small, which closes the edge rather than squeeze it (see above).
+dock(left: &Signal[int], right: &Signal[int], bottom: &Signal[int], side_min: int = 180,
+     bottom_min: int = 104, center_width: int = 220, center_height: int = 140) -> &Dock =
+    Dock(left, right, bottom, side_min, bottom_min, center_width, center_height, left.read(),
+         right.read(), bottom.read(), buf(), None)
+
+// The view of a dock as it stands when it is built.
+private struct Docked
+    dock: &Dock
+    center: &View
+    left: Option[&View]
+    right: Option[&View]
+    bottom: Option[&View]
+    zoom: Option[&View]
+
+    // The splits this frame's rectangle has room for.
+    private laid(self, r: Rect) -> &View
+        val d = self.dock
+        val keep_left = self.left.is_some() && r.w - 1 - d.center_width >= d.side_min
+        val used = if keep_left then d.side_min + 1 else 0
+        val keep_right = self.right.is_some() && r.w - used - 1 - d.center_width >= d.side_min
+        val keep_bottom = self.bottom.is_some() && r.h - 1 - d.center_height >= d.bottom_min
+        var row: Buf[Pane] = buf()
+
+        if keep_left
+            row.push(sized(self.left.unwrap(), d.left, min_width = d.side_min, max_width = DOCK_MAX,
+                           reset = d.left_reset))
+
+        row.push(flexed(self.center, min_width = d.center_width))
+
+        if keep_right
+            row.push(sized(self.right.unwrap(), d.right, min_width = d.side_min, max_width = DOCK_MAX,
+                           reset = d.right_reset))
+
+        val top = if row.len() == 1 then self.center else split_row(row.view())
+
+        if keep_bottom
+            split_column([flexed(top, min_width = d.center_height),
+                          sized(self.bottom.unwrap(), d.bottom, min_width = d.bottom_min,
+                                max_width = DOCK_MAX, reset = d.bottom_reset)])
+        else
+            top
+    end laid
+end Docked
+
+impl View for Docked
+    measure(&self, c: *Canvas, avail: Size) -> Size = avail
+
+    override weight(&self) -> int = 1
+
+    paint(&self, c: *Canvas, r: Rect)
+        self.zoom match
+            Some(z) -> z.paint(c, r)
+            None -> self.laid(r).paint(c, r)
+    end paint
+
+// The view of `d` around `center`: `tool(id)` is asked for the view of each tool that can be seen,
+// and only for those. Build it with the rest of the tree; every change to `d` asks for a rebuild.
+docked(d: &Dock, center: &View, tool: &Fn(string) -> &View) -> &View
+    val at = (e: DockEdge) -> d.shown_at(e) match
+        Some(id) -> Some(tool(id))
+        None -> None
+
+    d.maximized() match
+        Some(id) -> Docked(d, center, None, None, None, Some(tool(id)))
+        None -> Docked(d, center, at(DockEdge.Left), at(DockEdge.Right), at(DockEdge.Bottom), None)
+end docked

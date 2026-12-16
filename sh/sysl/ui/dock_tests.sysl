@@ -1,0 +1,708 @@
+module sh.sysl.ui
+
+import sysl.buf.{Buf, buf}
+
+// A tool or centre that says where it was put, so a test reads layout from what each was handed.
+private struct Spot
+    seen: &Signal[string]
+end Spot
+
+impl View for Spot
+    measure(&self, c: *Canvas, avail: Size) -> Size = Size(10, 40)
+
+    paint(&self, c: *Canvas, r: Rect) = self.seen.set(s"${r.x},${r.y} ${r.w}x${r.h}")
+
+// A dock with "tree" on the left, "symbols" on the right and "files" at the bottom, all shown, at
+// the sizes 260, 244 and 192 with the default minimums.
+private struct Fixture
+    dock: &Dock
+    left: &Signal[int]
+    right: &Signal[int]
+    bottom: &Signal[int]
+    center: &Signal[string]
+    tree: &Signal[string]
+    symbols: &Signal[string]
+    files: &Signal[string]
+    built: &Signal[string]
+end Fixture
+
+private fixture() -> Fixture
+    val left = signal(260)
+    val right = signal(244)
+    val bottom = signal(192)
+    val d = dock(left, right, bottom)
+
+    assert(d.register("tree", DockEdge.Left, shown = true).is_ok())
+    assert(d.register("symbols", DockEdge.Right, shown = true).is_ok())
+    assert(d.register("files", DockEdge.Bottom, shown = true).is_ok())
+
+    Fixture(d, left, right, bottom, signal(""), signal(""), signal(""), signal(""), signal(""))
+end fixture
+
+private val WINDOW: Rect = Rect(0, 0, 1100, 700)
+
+// Build the view afresh, as a frame loop does when anything was written, and paint it into `at`.
+// What a part was not painted in reads empty.
+private draw(f: Fixture, c: *Recorder, at: Rect)
+    f.center.set("")
+    f.tree.set("")
+    f.symbols.set("")
+    f.files.set("")
+    f.built.set("")
+
+    val v = docked(f.dock, Spot(f.center), id ->
+        f.built.set(f.built.read() + id + " ")
+
+        if id == "tree" then Spot(f.tree) elif id == "symbols" then Spot(f.symbols) else Spot(f.files))
+
+    render(v, c, at)
+end draw
+
+// Press at `x`, `y` and travel to `tx`, `ty` over frames, as a window would deliver them.
+private drag(f: Fixture, c: *Recorder, x: int, y: int, tx: int, ty: int)
+    draw(f, c, WINDOW)
+    c.point(x, y, true)
+    draw(f, c, WINDOW)
+    c.point(tx, ty, true)
+    draw(f, c, WINDOW)
+    c.point(tx, ty, false)
+    draw(f, c, WINDOW)
+end drag
+
+// ## Layout
+
+@test
+private the_side_tools_flank_the_centre_and_the_bottom_tool_spans_the_window()
+    val f = fixture()
+    var c = recorder()
+
+    draw(f, &c, WINDOW)
+
+    assert_eq(f.tree.read(), "0,0 260x507")
+    assert_eq(f.center.read(), "261,0 594x507", "1100 less two rules less 504")
+    assert_eq(f.symbols.read(), "856,0 244x507")
+    assert_eq(f.files.read(), "0,508 1100x192", "700 less one rule less 192 above it")
+end the_side_tools_flank_the_centre_and_the_bottom_tool_spans_the_window
+
+@test
+private only_the_tools_that_can_be_seen_are_built()
+    val f = fixture()
+    var c = recorder()
+
+    f.dock.hide("symbols")
+    draw(f, &c, WINDOW)
+
+    assert_eq(f.built.read(), "tree files ")
+    assert_eq(f.center.read(), "261,0 839x507", "the centre takes the right edge's room")
+    assert_eq(f.symbols.read(), "")
+
+    f.dock.maximize("files")
+    draw(f, &c, WINDOW)
+
+    assert_eq(f.built.read(), "files ", "maximized, only that one")
+end only_the_tools_that_can_be_seen_are_built
+
+@test
+private with_nothing_shown_the_centre_is_the_whole_dock()
+    val f = fixture()
+    var c = recorder()
+
+    f.dock.hide("tree")
+    f.dock.hide("symbols")
+    f.dock.hide("files")
+    draw(f, &c, WINDOW)
+
+    assert_eq(f.center.read(), "0,0 1100x700")
+end with_nothing_shown_the_centre_is_the_whole_dock
+
+@test
+private a_size_below_its_minimum_is_shown_at_the_minimum_and_left_alone()
+    val f = fixture()
+    var c = recorder()
+
+    f.left.set(50)
+    f.bottom.set(10)
+    draw(f, &c, WINDOW)
+
+    assert_eq(f.tree.read(), "0,0 180x595")
+    assert_eq(f.files.read(), "0,596 1100x104")
+    assert_eq(f.left.read(), 50)
+    assert_eq(f.bottom.read(), 10)
+end a_size_below_its_minimum_is_shown_at_the_minimum_and_left_alone
+
+@test
+private the_minimums_are_the_docks_own_to_choose()
+    val d = dock(signal(10), signal(10), signal(10), side_min = 50, bottom_min = 30,
+                 center_width = 100, center_height = 60)
+    val t = signal("")
+    val m = signal("")
+    var c = recorder()
+
+    assert(d.register("t", DockEdge.Left, shown = true).is_ok())
+
+    render(docked(d, Spot(m), id -> Spot(t)), &c, Rect(0, 0, 151, 100))
+
+    assert_eq(t.read(), "0,0 50x100")
+    assert_eq(m.read(), "51,0 100x100")
+
+    render(docked(d, Spot(m), id -> Spot(t)), &c, Rect(0, 0, 150, 100))
+
+    assert_eq(t.read(), "0,0 50x100", "not painted again: the edge closed")
+    assert_eq(m.read(), "0,0 150x100")
+end the_minimums_are_the_docks_own_to_choose
+
+// ## A window too small
+
+@test
+private a_narrow_window_closes_the_edges_and_a_wide_one_brings_them_back_at_their_sizes()
+    val f = fixture()
+    var c = recorder()
+
+    drag(f, &c, 260, 200, 311, 200)
+    draw(f, &c, Rect(0, 0, 150, 70))
+
+    assert_eq(f.center.read(), "0,0 150x70")
+    assert_eq(f.tree.read(), "")
+    assert_eq(f.files.read(), "")
+    assert_eq(f.left.read(), 311, "nothing written")
+    assert(f.dock.visible("tree"), "and the tool is still shown, only closed")
+
+    draw(f, &c, WINDOW)
+
+    assert_eq(f.tree.read(), "0,0 311x507")
+    assert_eq(f.center.read(), "312,0 543x507")
+end a_narrow_window_closes_the_edges_and_a_wide_one_brings_them_back_at_their_sizes
+
+// The left stays while 401 points leave the centre 220 beside the left's 180 and a rule; the right
+// while 582 points leave room for both sides.
+@test
+private each_edge_closes_exactly_where_its_minimum_and_the_centres_no_longer_fit()
+    val f = fixture()
+    var c = recorder()
+
+    draw(f, &c, Rect(0, 0, 582, 700))
+
+    assert_eq(f.tree.read(), "0,0 180x507", "both sides at their minimums")
+    assert_eq(f.center.read(), "181,0 220x507")
+    assert_eq(f.symbols.read(), "402,0 180x507")
+
+    draw(f, &c, Rect(0, 0, 581, 700))
+
+    assert_eq(f.symbols.read(), "", "one point less closes the right")
+    assert_eq(f.tree.read(), "0,0 260x507", "and the left has its own width back")
+    assert_eq(f.center.read(), "261,0 320x507")
+
+    draw(f, &c, Rect(0, 0, 401, 700))
+
+    assert_eq(f.tree.read(), "0,0 180x507")
+
+    draw(f, &c, Rect(0, 0, 400, 700))
+
+    assert_eq(f.tree.read(), "")
+    assert_eq(f.center.read(), "0,0 400x507")
+    assert_eq(f.left.read(), 260)
+    assert_eq(f.right.read(), 244)
+end each_edge_closes_exactly_where_its_minimum_and_the_centres_no_longer_fit
+
+@test
+private the_bottom_closes_where_its_minimum_and_the_centres_height_no_longer_fit()
+    val f = fixture()
+    var c = recorder()
+
+    draw(f, &c, Rect(0, 0, 1100, 245))
+
+    assert_eq(f.files.read(), "0,141 1100x104")
+    assert_eq(f.center.read(), "261,0 594x140")
+
+    draw(f, &c, Rect(0, 0, 1100, 244))
+
+    assert_eq(f.files.read(), "")
+    assert_eq(f.center.read(), "261,0 594x244")
+    assert_eq(f.bottom.read(), 192)
+end the_bottom_closes_where_its_minimum_and_the_centres_height_no_longer_fit
+
+@test
+private a_dock_given_no_room_draws_without_crashing()
+    val f = fixture()
+    var c = recorder()
+
+    draw(f, &c, Rect(0, 0, 0, 0))
+
+    assert_eq(f.center.read(), "0,0 0x0")
+end a_dock_given_no_room_draws_without_crashing
+
+// ## Dragging, with nothing routed by the application
+
+@test
+private dragging_the_three_rules_sets_the_three_sizes()
+    val f = fixture()
+    var c = recorder()
+
+    drag(f, &c, 260, 200, 311, 200)
+    assert_eq(f.left.read(), 311)
+
+    drag(f, &c, 855, 200, 800, 200)
+    assert_eq(f.right.read(), 299, "the right grows as its rule moves left")
+
+    drag(f, &c, 20, 507, 20, 499)
+    assert_eq(f.bottom.read(), 200)
+
+    assert_eq(f.center.read(), "312,0 488x499")
+    assert_eq(f.files.read(), "0,500 1100x200")
+end dragging_the_three_rules_sets_the_three_sizes
+
+@test
+private hiding_a_tool_and_showing_it_again_keeps_its_dragged_size()
+    val f = fixture()
+    var c = recorder()
+
+    drag(f, &c, 260, 200, 311, 200)
+    f.dock.toggle("tree")
+    draw(f, &c, WINDOW)
+
+    assert_eq(f.center.read(), "0,0 855x507")
+
+    f.dock.toggle("tree")
+    draw(f, &c, WINDOW)
+
+    assert_eq(f.center.read(), "312,0 543x507")
+end hiding_a_tool_and_showing_it_again_keeps_its_dragged_size
+
+@test
+private a_drag_stops_where_the_centre_reaches_its_minimum()
+    val f = fixture()
+    var c = recorder()
+
+    drag(f, &c, 260, 200, 1000, 200)
+
+    assert_eq(f.left.read(), 634, "1098 less the right's 244 less the centre's 220")
+
+    drag(f, &c, 20, 507, 20, 0)
+
+    assert_eq(f.bottom.read(), 559, "699 less the centre's 140")
+end a_drag_stops_where_the_centre_reaches_its_minimum
+
+@test
+private a_double_click_on_a_rule_puts_the_size_back_to_what_it_started_at()
+    val f = fixture()
+    var c = recorder()
+
+    f.left.set(400)
+    draw(f, &c, WINDOW)
+    c.press(400, 200, PointerButton.Primary)
+    draw(f, &c, WINDOW)
+    c.let_go(400, 200, PointerButton.Primary)
+    draw(f, &c, WINDOW)
+    c.press(400, 200, PointerButton.Primary)
+    c.counted(2)
+    draw(f, &c, WINDOW)
+
+    assert_eq(f.left.read(), 260)
+end a_double_click_on_a_rule_puts_the_size_back_to_what_it_started_at
+
+@test
+private the_resize_cursor_shows_over_each_rule_and_nowhere_else()
+    val f = fixture()
+    var c = recorder()
+
+    c.point(262, 200)
+    draw(f, &c, WINDOW)
+    assert(c.shape() == Cursor.EwResize, "the left rule")
+
+    c.point(855, 200)
+    draw(f, &c, WINDOW)
+    assert(c.shape() == Cursor.EwResize, "the right rule")
+
+    c.point(500, 507)
+    draw(f, &c, WINDOW)
+    assert(c.shape() == Cursor.NsResize, "the bottom rule")
+
+    c.point(500, 200)
+    draw(f, &c, WINDOW)
+    assert(c.shape() == Cursor.Arrow, "the centre")
+end the_resize_cursor_shows_over_each_rule_and_nowhere_else
+
+@test
+private a_maximized_tool_has_no_rules_to_drag()
+    val f = fixture()
+    var c = recorder()
+
+    f.dock.maximize("files")
+    c.point(260, 200)
+    draw(f, &c, WINDOW)
+
+    assert(c.shape() == Cursor.Arrow)
+
+    drag(f, &c, 260, 200, 311, 200)
+
+    assert_eq(f.left.read(), 260)
+end a_maximized_tool_has_no_rules_to_drag
+
+@test
+private the_snapshot_names_each_rule_the_dock_shows()
+    val f = fixture()
+    var c = recorder()
+    val v = docked(f.dock, Spot(f.center), id -> Spot(f.tree))
+    val s = snapshot(v, &c, WINDOW)
+    var widths = ""
+
+    for e in s.entries.view()
+        if e.role == "divider" then widths += e.value + " "
+
+    assert_eq(widths, "260 244 192 ")
+end the_snapshot_names_each_rule_the_dock_shows
+
+// ## Showing, hiding, moving
+
+@test
+private one_tool_per_edge_and_showing_another_hides_the_first()
+    val f = fixture()
+
+    assert(f.dock.register("outline", DockEdge.Left).is_ok())
+    assert(!f.dock.visible("outline"), "registered hidden by default")
+    assert_eq(f.dock.shown_at(DockEdge.Left), Some("tree"))
+
+    f.dock.show("outline")
+
+    assert(!f.dock.visible("tree"))
+    assert(f.dock.visible("outline"))
+    assert(f.dock.visible("symbols"), "another edge is untouched")
+
+    assert(f.dock.register("todo", DockEdge.Left, shown = true).is_ok())
+    assert(!f.dock.visible("outline"), "registering shown hides the edge's tool too")
+end one_tool_per_edge_and_showing_another_hides_the_first
+
+@test
+private moving_to_an_occupied_edge_hides_the_tool_that_was_there()
+    val f = fixture()
+    var c = recorder()
+
+    f.dock.move("tree", DockEdge.Right)
+
+    assert(!f.dock.visible("symbols"))
+    assert(f.dock.visible("tree"))
+    assert_eq(f.dock.edge_of("tree"), Some(DockEdge.Right))
+    assert_eq(f.dock.shown_at(DockEdge.Left), None)
+
+    draw(f, &c, WINDOW)
+
+    assert_eq(f.tree.read(), "856,0 244x507", "at the right edge's size")
+    assert_eq(f.center.read(), "0,0 855x507")
+
+    f.dock.show("symbols")
+
+    assert(!f.dock.visible("tree"), "bringing the other back hides the mover")
+end moving_to_an_occupied_edge_hides_the_tool_that_was_there
+
+@test
+private moving_a_hidden_tool_shows_it_and_moving_to_its_own_edge_keeps_it_there()
+    val f = fixture()
+
+    f.dock.hide("tree")
+    f.dock.move("tree", DockEdge.Left)
+
+    assert(f.dock.visible("tree"))
+    assert_eq(f.dock.edge_of("tree"), Some(DockEdge.Left))
+end moving_a_hidden_tool_shows_it_and_moving_to_its_own_edge_keeps_it_there
+
+@test
+private cycling_goes_left_right_bottom_and_round()
+    val f = fixture()
+
+    f.dock.cycle("tree")
+    assert_eq(f.dock.edge_of("tree"), Some(DockEdge.Right))
+
+    f.dock.cycle("tree")
+    assert_eq(f.dock.edge_of("tree"), Some(DockEdge.Bottom))
+    assert(!f.dock.visible("files"))
+
+    f.dock.cycle("tree")
+    assert_eq(f.dock.edge_of("tree"), Some(DockEdge.Left))
+    assert(f.dock.visible("tree"))
+    assert_eq(next_edge(DockEdge.Bottom), DockEdge.Left)
+end cycling_goes_left_right_bottom_and_round
+
+@test
+private toggle_hides_what_is_seen_and_shows_what_is_not()
+    val f = fixture()
+
+    f.dock.toggle("tree")
+    assert(!f.dock.visible("tree"))
+
+    f.dock.toggle("tree")
+    assert(f.dock.visible("tree"))
+end toggle_hides_what_is_seen_and_shows_what_is_not
+
+@test
+private every_change_asks_for_a_rebuild()
+    val f = fixture()
+    var before = writes()
+
+    f.dock.hide("tree")
+    assert(writes() > before, "hide")
+
+    before = writes()
+    f.dock.maximize("files")
+    assert(writes() > before, "maximize")
+
+    before = writes()
+    f.dock.restore()
+    assert(writes() > before, "restore")
+end every_change_asks_for_a_rebuild
+
+// ## Ids
+
+@test
+private a_second_tool_under_one_id_is_refused_and_changes_nothing()
+    val f = fixture()
+
+    f.dock.register("tree", DockEdge.Bottom, shown = true) match
+        Ok(_) -> assert(false, "accepted a duplicate")
+        Err(m) -> assert_eq(m, "a tool is already registered as 'tree'")
+
+    assert_eq(f.dock.edge_of("tree"), Some(DockEdge.Left))
+    assert(f.dock.visible("files"), "the bottom was not touched")
+    assert_eq(f.dock.ids().len(), 3)
+end a_second_tool_under_one_id_is_refused_and_changes_nothing
+
+@test
+private an_empty_id_or_one_holding_white_space_is_refused()
+    val d = dock(signal(1), signal(1), signal(1))
+
+    assert(d.register("", DockEdge.Left).is_err())
+    assert(d.register("a b", DockEdge.Left).is_err())
+    assert(d.register("a\tb", DockEdge.Left).is_err())
+    assert(d.register("a\nb", DockEdge.Left).is_err())
+    assert(d.register("a-b.c", DockEdge.Left).is_ok(), "punctuation is fine")
+    assert_eq(d.ids().len(), 1)
+end an_empty_id_or_one_holding_white_space_is_refused
+
+@test
+private an_unknown_id_changes_nothing()
+    val f = fixture()
+    val before = f.dock.arrangement().to_text()
+
+    f.dock.show("nope")
+    f.dock.hide("nope")
+    f.dock.toggle("nope")
+    f.dock.move("nope", DockEdge.Left)
+    f.dock.cycle("nope")
+    f.dock.maximize("nope")
+
+    assert_eq(f.dock.arrangement().to_text(), before)
+    assert(!f.dock.has("nope"))
+    assert(!f.dock.visible("nope"))
+    assert_eq(f.dock.edge_of("nope"), None)
+    assert_eq(f.dock.maximized(), None)
+end an_unknown_id_changes_nothing
+
+// ## Maximize
+
+@test
+private a_maximized_tool_fills_the_dock_and_nothing_else_is_painted()
+    val f = fixture()
+    var c = recorder()
+
+    f.dock.maximize("files")
+    draw(f, &c, WINDOW)
+
+    assert_eq(f.files.read(), "0,0 1100x700")
+    assert_eq(f.center.read(), "")
+    assert_eq(f.tree.read(), "")
+    assert(!f.dock.visible("tree"), "the others cannot be seen")
+    assert(f.dock.visible("files"))
+
+    f.dock.restore()
+    draw(f, &c, WINDOW)
+
+    assert(f.dock.visible("tree"))
+    assert_eq(f.files.read(), "0,508 1100x192")
+end a_maximized_tool_fills_the_dock_and_nothing_else_is_painted
+
+@test
+private maximize_twice_restores_and_a_hidden_tool_is_shown_to_be_maximized()
+    val f = fixture()
+
+    f.dock.maximize("files")
+    f.dock.maximize("files")
+    assert_eq(f.dock.maximized(), None)
+
+    f.dock.hide("tree")
+    f.dock.maximize("tree")
+    assert_eq(f.dock.maximized(), Some("tree"))
+    assert(f.dock.visible("tree"))
+
+    f.dock.maximize("symbols")
+    assert_eq(f.dock.maximized(), Some("symbols"), "maximizing another moves it over")
+end maximize_twice_restores_and_a_hidden_tool_is_shown_to_be_maximized
+
+@test
+private hiding_the_maximized_tool_ends_the_maximize_and_hiding_another_does_not()
+    val f = fixture()
+
+    f.dock.maximize("files")
+    f.dock.hide("tree")
+    assert_eq(f.dock.maximized(), Some("files"))
+
+    f.dock.hide("files")
+    assert_eq(f.dock.maximized(), None)
+    assert(!f.dock.visible("files"))
+    assert(f.dock.visible("symbols"))
+end hiding_the_maximized_tool_ends_the_maximize_and_hiding_another_does_not
+
+@test
+private showing_any_tool_ends_the_maximize()
+    val f = fixture()
+
+    f.dock.maximize("files")
+    f.dock.show("tree")
+
+    assert_eq(f.dock.maximized(), None)
+
+    f.dock.maximize("files")
+    f.dock.toggle("tree")
+
+    assert_eq(f.dock.maximized(), None, "toggling a shown tool behind a maximize shows it")
+    assert(f.dock.visible("tree"))
+end showing_any_tool_ends_the_maximize
+
+@test
+private restoring_after_the_window_changed_size_lays_out_for_the_new_size()
+    val f = fixture()
+    var c = recorder()
+
+    f.dock.maximize("tree")
+    draw(f, &c, Rect(0, 0, 500, 300))
+
+    assert_eq(f.tree.read(), "0,0 500x300")
+
+    f.dock.restore()
+    draw(f, &c, Rect(0, 0, 500, 300))
+
+    assert_eq(f.symbols.read(), "", "too narrow for the right")
+    assert_eq(f.tree.read(), "0,0 260x140")
+
+    draw(f, &c, WINDOW)
+
+    assert_eq(f.center.read(), "261,0 594x507", "and the full window has everything as it was")
+end restoring_after_the_window_changed_size_lays_out_for_the_new_size
+
+// ## The arrangement
+
+@test
+private the_arrangement_is_written_as_a_versioned_text()
+    val f = fixture()
+
+    f.dock.move("tree", DockEdge.Right)
+    f.left.set(300)
+
+    assert_eq(f.dock.arrangement().to_text(),
+              "dock 1\nsizes 300 244 192\ntool tree right shown\ntool symbols right hidden\n" +
+              "tool files bottom shown\n")
+end the_arrangement_is_written_as_a_versioned_text
+
+@test
+private an_arrangement_round_trips_through_its_text_and_lays_out_the_same()
+    val f = fixture()
+    var c = recorder()
+
+    drag(f, &c, 260, 200, 311, 200)
+    f.dock.move("tree", DockEdge.Right)
+    f.dock.maximize("files")
+
+    val text = f.dock.arrangement().to_text()
+    val g = fixture()
+
+    DockArrangement.parse(text) match
+        Ok(a) ->
+            assert_eq(a.to_text(), text)
+
+            g.dock.apply(a)
+        Err(e) -> assert(false, e.message)
+
+    assert_eq(g.dock.arrangement().to_text(), text)
+    assert_eq(g.dock.maximized(), None, "a maximize is not kept")
+    assert_eq(g.left.read(), 311)
+
+    draw(g, &c, WINDOW)
+
+    assert_eq(g.tree.read(), "856,0 244x507")
+    assert_eq(g.center.read(), "0,0 855x507", "the left is empty now")
+
+    g.dock.show("symbols")
+
+    assert(!g.dock.visible("tree"), "tree really is on the right")
+end an_arrangement_round_trips_through_its_text_and_lays_out_the_same
+
+@test
+private applying_passes_over_unknown_tools_and_leaves_unlisted_ones_in_place()
+    val f = fixture()
+    val text = "dock 1\nsizes 200 200 150\ntool ghost bottom shown\ntool files left shown\n"
+
+    DockArrangement.parse(text) match
+        Ok(a) -> f.dock.apply(a)
+        Err(e) -> assert(false, e.message)
+
+    assert(!f.dock.has("ghost"))
+    assert_eq(f.dock.edge_of("files"), Some(DockEdge.Left))
+    assert(f.dock.visible("files"))
+    assert(!f.dock.visible("tree"), "unlisted, but its edge went to files")
+    assert(f.dock.visible("symbols"), "unlisted and untouched")
+    assert_eq(f.bottom.read(), 150)
+end applying_passes_over_unknown_tools_and_leaves_unlisted_ones_in_place
+
+@test
+private the_text_may_carry_trailing_blank_lines_carriage_returns_and_wide_spaces()
+    val text = "dock 1\r\nsizes  1   2 3\r\ntool a bottom hidden\r\n\n\n"
+
+    DockArrangement.parse(text) match
+        Ok(a) -> assert_eq(a.to_text(), "dock 1\nsizes 1 2 3\ntool a bottom hidden\n")
+        Err(e) -> assert(false, s"${e.line}: ${e.message}")
+
+    DockArrangement.parse("dock 1\nsizes 0 100000 5") match
+        Ok(a) -> assert_eq(a.right, 100000, "the bounds are inclusive, no final line break needed")
+        Err(e) -> assert(false, e.message)
+end the_text_may_carry_trailing_blank_lines_carriage_returns_and_wide_spaces
+
+// The line and a part of the message a malformed text is refused with.
+private refused(text: string, line: int, says: string)
+    DockArrangement.parse(text) match
+        Ok(_) -> assert(false, s"accepted: ${text}")
+        Err(e) ->
+            assert_eq(e.line, line, text)
+            assert(e.message.contains(says), e.message)
+end refused
+
+@test
+private every_malformed_shape_is_refused_with_its_line_and_what_was_wrong()
+    refused("", 1, "empty")
+    refused(" \n\n", 1, "empty")
+    refused("v1,22,33,44|tree,X,0", 1, "version line")
+    refused("dock\nsizes 1 2 3", 1, "version line")
+    refused("dock 1 extra\nsizes 1 2 3", 1, "version line")
+    refused("dok 1\nsizes 1 2 3", 1, "version line")
+    refused("dock 2\nsizes 1 2 3", 1, "version '2'")
+    refused("dock 1\n", 2, "no 'sizes'")
+    refused("dock 1\ntool a left shown\n", 3, "no 'sizes'")
+    refused("dock 1\nsizes 1 2", 2, "sizes <left>")
+    refused("dock 1\nsizes 1 2 3 4", 2, "sizes <left>")
+    refused("dock 1\nsizes 1 2x 3", 2, "'2x' is not a whole number")
+    refused("dock 1\nsizes 1 -2 3", 2, "not from 0 to 100000")
+    refused("dock 1\nsizes 1 2 100001", 2, "not from 0 to 100000")
+    refused("dock 1\nsizes 1 2 3\nsizes 1 2 3", 3, "second 'sizes'")
+    refused("dock 1\nsizes 1 2 3\ntool a left", 3, "tool <id>")
+    refused("dock 1\nsizes 1 2 3\ntool a left shown now", 3, "tool <id>")
+    refused("dock 1\nsizes 1 2 3\ntool a top shown", 3, "'top' is not an edge")
+    refused("dock 1\nsizes 1 2 3\ntool a left open", 3, "neither 'shown' nor 'hidden'")
+    refused("dock 1\nsizes 1 2 3\ntool a left hidden\ntool a right hidden", 4, "listed twice")
+    refused("dock 1\nsizes 1 2 3\ntool a left shown\ntool b left shown", 4, "both shown on the left")
+    refused("dock 1\nsizes 1 2 3\npane a left shown", 3, "'pane' starts no line")
+    refused("dock 1\nsizes 1 2 3\n\ntool a left shown", 3, "blank line")
+end every_malformed_shape_is_refused_with_its_line_and_what_was_wrong
+
+@test
+private two_tools_on_one_edge_are_fine_while_only_one_is_shown()
+    DockArrangement.parse("dock 1\nsizes 1 2 3\ntool a left shown\ntool b left hidden\n") match
+        Ok(a) -> assert_eq(a.places.len(), 2)
+        Err(e) -> assert(false, e.message)
+end two_tools_on_one_edge_are_fine_while_only_one_is_shown
