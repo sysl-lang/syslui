@@ -1,7 +1,7 @@
 // syslUI — a declarative retained user interface for a machine with a heap.
 //
 //     dependencies {
-//       syslui { git = "github.com/sysl-lang/syslui", version = "0.2.9" }
+//       syslui { git = "github.com/sysl-lang/syslui", version = "0.2.10" }
 //     }
 //
 // **The presentation is not in here.** What the toolkit produces is a block of premultiplied ARGB32
@@ -20,9 +20,9 @@
 
 package {
   name    = "syslui"
-  version = "0.2.9"
+  version = "0.2.10"
 
-  // **The floor is 0.20.1, the compiler the dock view was written and tested with**; it was not
+  // **The floor is 0.20.1, the compiler the dock and code-editor views were written and tested with**; it was not
   // built on anything older. Before the dock, the package's own source asked for less: an
   // indented block tree (`column(spacing = 8):`), `Size` and `Rect` writing their own `Eq`, `sysl.seq`,
   // the **leading-dot call chain** that `style.sysl` breaks a modifier chain with, and a default
