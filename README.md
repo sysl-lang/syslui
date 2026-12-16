@@ -527,6 +527,45 @@ docked(tools, editor, id -> if id == "project" then tree else outline)
   `DockArrangement.parse(text)` reads one back, refusing anything malformed with the line and what was
   wrong (`DockTextError`). `d.apply(a)` takes it on, passing over ids no longer registered.
 
+## Code editor
+
+`document(text)` is the text being edited — rows, a caret and selection, undo — and
+`code_editor(doc, id, width, rows, highlighter, on_clipboard)` is its view: a line-number gutter, the
+rows that fit, a scrollbar, and the keys and pointer of an editor.
+
+```
+val doc = document(source)
+val editor = code_editor(doc, 7, rows = 30, on_clipboard = o -> o match
+    Outcome.Copy(t) -> clipboard_set(t)
+    Outcome.Cut(t) -> clipboard_set(t)
+    Outcome.Paste -> doc.insert(clipboard_get())
+    _ -> ())
+```
+
+(`clipboard_set`/`clipboard_get` stand for the application's own. Outside a key, `editor.paste(text)`
+inserts and scrolls to the caret.)
+
+- **A `Pos` is a row and a BYTE column**, always on a character boundary — the unit of sysl strings
+  and of the text field, so a column slices `doc.line(row)` directly. A binding whose host counts
+  characters converts at its edge. `display_column` and `column_for` convert to and from screen
+  cells, a tab being four.
+- **Line endings are kept**: a row never holds `\r` or `\n`, and `doc.text()` joins the rows with the
+  ending of the text's first line break, so a CRLF file saves as CRLF.
+- **Undo walks back 200 edits**; a run of typing is not merged, each edit is a step, and redo is lost
+  on a new edit. `mark_saved()` records the save point, and `dirty()` is false again when undo or redo
+  comes back to it.
+- **The keys**: arrows (Alt or Ctrl for words, Shift to extend), Home/End, PageUp/PageDown by the rows
+  shown, ⌘ with an arrow to a line's or the text's ends, Backspace/Delete, Tab as two spaces, Enter
+  keeping the line's indentation, and the shortcut key with `A C X V Z` (Shift+Z redoes). The clipboard
+  is the application's: `press` answers `Outcome.Copy`/`Cut`/`Paste` and `on_clipboard` is told.
+- **The pointer**: a tap places the caret, Shift extends, a drag selects, the wheel scrolls.
+  `reveal_line`, `select_range`, `scroll_by` and `find_next` drive it from a menu or a search box.
+- **Highlighting is a `LineHighlighter`**: one row at a time from the state the row above left, the
+  state an `int` the highlighter hands out (equal states, equal ints). It is incremental and lazy: an
+  edit re-highlights its own rows, and the rows below only while the state leaving a row changes — so
+  typing inside a line costs one row, and opening a block comment runs no further than the last row
+  shown. This package ships `plain_highlighter()`, which colours nothing; a grammar lives elsewhere.
+
 ## Spacing
 
 ```
