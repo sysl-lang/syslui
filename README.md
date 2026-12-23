@@ -319,8 +319,12 @@ fallback_font(() -> Some(bytes))        // face 0; a second argument picks one f
   canvas given no fallbacks. Text the main face has is drawn exactly as without them.
 
 `c.text_in(r, t)` draws as `text` does, but keeps a run from a fallback to the width of `r`: centred, and
-smaller where it is too wide. That is how a grid of cells places a wide character in its two. A Powerline
-separator (U+E0B0 to U+E0BF) from a fallback is stretched to fill `r`.
+smaller where it is too wide. That is how a grid of cells places a wide character in its two.
+
+The four Powerline separators, U+E0B0 to U+E0B3, are drawn as shapes on a canvas with fallbacks whose face
+lacks them, and `text_in` fills `r` with one. Other private-use characters mean what each font decided, so
+they are looked for in a face the program chose and not in one made with `private_use = false`, which is how
+`syslui-sdl` makes those it finds.
 
 ## Positioning: the grid
 

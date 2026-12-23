@@ -3,7 +3,7 @@ module sh.sysl.ui
 import sysl.buf.{Buf, buf}
 import sysl.container.{Map, map}
 import sysl.slices.as_ptr
-import sysl.unicode.graphemes_of
+import sysl.unicode.{Form, graphemes_of, normalize}
 import sh.sysl.plutovg
 import sh.sysl.plutovg.c as native
 
@@ -157,7 +157,40 @@ private const ASCII: string = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNO
 private enum With
     Outlines(cut: &Cut)
     Pictures(face: &ColorFont, glyphs: Buf[usize])
+
+    // A Powerline separator, drawn in a line of the regular face.
+    Separator(c: u32, face: &plutovg.Font)
 end With
+
+// How wide a separator is where nothing gives it a cell: a monospaced face's usual advance.
+private const SEPARATOR: f32 = 0.6
+
+// A Powerline separator filling the box from `(x, y)`: `U+E0B0` and `U+E0B2` are triangles pointing right
+// and left, and the character after each is its outline.
+//
+// **They are drawn rather than looked for** because hardly a machine has a font with them, and because they
+// have to meet the cells on either side, which no other font's do. PlutoVG's path is the canvas's own.
+private separate(vg: &plutovg.Canvas, c: u32, x: f32, y: f32, w: f32, h: f32)
+    val right = c < 0xE0B2
+    val foot = if right then x else x + w
+    val tip = if right then x + w else x
+
+    vg.begin()
+    vg.move_to(foot, y)
+    vg.line_to(tip, y + h / 2.0)
+    vg.line_to(foot, y + h)
+
+    if c % 2 == 0
+        vg.close_path()
+        vg.fill()
+    else
+        var none: [1]f32
+
+        vg.line_width(h / 20.0)
+        vg.line_join(plutovg.LineJoin.Miter)
+        vg.dash(none[0..<0])
+        vg.stroke()
+end separate
 
 // A stretch of a run that comes out of one face.
 private struct Piece
@@ -168,6 +201,7 @@ private struct Piece
         self.with_ match
             Outlines(cut) -> cut.advance(vg, self.text, pt)
             Pictures(face, glyphs) -> face.advance(glyphs, pt)
+            Separator(_, _) -> SEPARATOR * pt
 
     private draw(&self, vg: &plutovg.Canvas, x: f32, y: f32, pt: f32) -> f32
         self.with_ match
@@ -178,6 +212,11 @@ private struct Piece
                 native.canvas_get_matrix(vg.handle, &m[0])
                 face.draw(vg, glyphs, x, y, pt, f32(native_pixel_scale(m[..])))
                 face.advance(glyphs, pt)
+            Separator(c, face) ->
+                val m = face.metrics(pt)
+
+                separate(vg, c, x, y - m.ascent, SEPARATOR * pt, f32(line_height(m)))
+                SEPARATOR * pt
     end draw
 end Piece
 
@@ -243,6 +282,12 @@ private[ui] struct Cuts
             p.with_ match
                 Outlines(c) -> if c.foreign then foreign = true
                 Pictures(_, _) -> foreign = true
+                Separator(c, _) ->
+                    foreign = true
+
+                    if all.len() == 1
+                        separate(vg, c, x, top, w, h)
+                        return
 
         if !foreign || needs <= 0.0
             self.draw(vg, style, t, x, y, pt)
@@ -261,7 +306,7 @@ private[ui] struct Cuts
                         vg.translate(-ink.x, -ink.y)
                         vg.fill_text(t, 0.0, 0.0)
                         return
-                Pictures(_, _) -> ()
+                _ -> ()
 
         val size = if needs > w then pt * w / needs else pt
         val wide = if needs > w then w else needs
@@ -368,6 +413,29 @@ private[ui] struct Cuts
             if cut.all(vg, s, true)
                 out.push(Piece(Outlines(cut), cut.quiet(vg, s)))
                 return 1
+
+        for c in s.chars
+            if u32(c) >= 0xE0B0 && u32(c) <= 0xE0B3
+                out.push(Piece(Separator(u32(c), self.made[0].face), s))
+                return 1
+
+        // **A letter and a mark that are one character are looked for as one**, as names from a Mac's disk
+        // come apart: `か` and U+3099 are `が`, which every kana face has, and Hangul likewise.
+        val whole = normalize(Form.Nfc, s)
+
+        if whole.len != s.len
+            for cut in [self.styled[style.index()], self.made[style.index()]]
+                if cut.all(vg, whole, true)
+                    out.push(Piece(Outlines(cut), cut.quiet(vg, whole)))
+                    return 1
+
+            for f in self.fallbacks
+                f.outline(style) match
+                    None -> ()
+                    Some(cut) ->
+                        if f.covers(whole)
+                            out.push(Piece(Outlines(cut), loud(whole)))
+                            return 1
 
         // The word: up to the next cluster that is a picture or that the regular faces have.
         var stop = i + 1

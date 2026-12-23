@@ -61,14 +61,20 @@ private[ui] struct ColorFont
                 part.push(all[i])
                 continue
 
-            // A tone with no glyph of its own for what it is on is left out rather than drawn beside it.
-            val g = self.whole(part) match
-                Some(g) -> g
-                None -> if part.len() > 0 then self.tables.glyph(part[0]) else 0
+            self.whole(part) match
+                Some(g) -> out.push(g)
+                None ->
+                    for k in 0..<part.len()
+                        // A tone with no glyph of its own for what it is on is left out rather than drawn
+                        // beside it. A flag nobody has is its two letters.
+                        if k > 0 && (part[k] == 0xFE0F || part[k] >= 0x1F3FB && part[k] <= 0x1F3FF) then continue
 
-            if g == 0 then return buf()
+                        val g = self.tables.glyph(part[k])
 
-            out.push(g)
+                        if g == 0 then return buf()
+
+                        out.push(g)
+
             part = buf()
 
         out

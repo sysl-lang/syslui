@@ -17,6 +17,7 @@ import sh.sysl.plutovg
 struct FallbackFont
     private read: &Fn() -> Option[[]const u8]
     private index: int
+    private private_use: bool
     private asked: bool
     private tables: Option[&Tables]
     private outlines: Buf[&Cut]
@@ -71,6 +72,7 @@ struct FallbackFont
             None -> false
             Some(t) ->
                 for c in cluster.chars
+                    if !self.private_use && unassigned(u32(c)) then return false
                     if !silent(u32(c)) && t.glyph(u32(c)) == 0 then return false
 
                 true
@@ -79,8 +81,14 @@ end FallbackFont
 
 // A face that `read` answers the bytes of when it is first needed: a font file, or face `index` of a
 // collection. `None` from it, or bytes that are no font, is a face with nothing in it.
-fallback_font(read: &Fn() -> Option[[]const u8], index: int = 0) -> &FallbackFont =
-    FallbackFont(read, index, false, None, buf(), None)
+//
+// **`private_use` is whether to look in it for the characters every font gives its own meaning to**, from
+// U+E000 and from U+F0000: right for an icon font a program chose, and wrong for one that happens to be on
+// the machine, whose picture for a character would be some other font's sign.
+fallback_font(read: &Fn() -> Option[[]const u8], index: int = 0, private_use: bool = true) -> &FallbackFont =
+    FallbackFont(read, index, private_use, false, None, buf(), None)
+
+private unassigned(c: u32) -> bool = c >= 0xE000 && c <= 0xF8FF || c >= 0xF0000
 
 // A character that says how its neighbours are drawn and draws nothing: the joiners and the variation
 // selectors. A face without one still has the character it is on.

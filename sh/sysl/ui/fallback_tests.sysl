@@ -67,14 +67,25 @@ private made(blocks: []const Block, more: []const Named = []) -> Buf[u8]
     cmap.u32s(0)
     cmap.u32s(n - 1)
 
-    for i in 1..<n
-        cmap.u32s(blocks[usize(i - 1)].c)
-        cmap.u32s(blocks[usize(i - 1)].c)
-        cmap.u32s(i)
+    // In order of character, which is what a reader searches by; the glyphs are in the order given.
+    var last = -1
+
+    for _ in 1..<n
+        var next = 0
+
+        for i in 1..<n
+            val c = blocks[usize(i - 1)].c
+
+            if c > last && (next == 0 || c < blocks[usize(next - 1)].c) then next = i
+
+        last = blocks[usize(next - 1)].c
+        cmap.u32s(last)
+        cmap.u32s(last)
+        cmap.u32s(next)
 
     val (head, hhea, maxp) = (out(), out(), out())
 
-    head.all([1, 0, 1, 0, 0, 0, 0x5F0F, 0x3CF5, 0, 1000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1000, 1000, 0, 8, 2, 1, 0])
+    head.all([1, 0, 1, 0, 0, 0, 0x5F0F, 0x3CF5, 0, 1000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1000, 1000, 0, 8, 2, 1, 0])
     hhea.all([1, 0, 800, -200, 0, 1000, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, n])
     maxp.all([1, 0, n, 4, 1, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0])
 
@@ -179,22 +190,22 @@ end a_word_comes_whole_from_one_face_where_one_has_it
 @test
 private a_fallback_is_read_at_the_first_missing_character_and_once()
     val font = plain()
-    val read = signal(0)
     val b = made([Block(0x4E00, 1000, 900)])
-    val none = signal(0)
+    val empty = signal(0)
+    val full = signal(0)
     var p = sheet(font, [fallback_font(() ->
-        none.set(none.get() + 1)
+        empty.set(empty.read() + 1)
         None), fallback_font(() ->
-        read.set(read.get() + 1)
+        full.set(full.read() + 1)
         Some(b.view()))])
 
     p.c.text(Rect(0, 0, 200, 40), "a xe a")
     wide(&p, "axe")
-    assert_eq(read.get(), 0, "nothing was missing")
+    assert_eq(full.read(), 0, "nothing was missing")
     p.c.text(Rect(0, 0, 200, 40), "一")
     p.c.text(Rect(0, 0, 200, 40), "丁")
     wide(&p, "丁一丂")
-    assert_eq((none.get(), read.get()), (1, 1), "each once, the one with nothing too")
+    assert_eq((empty.read(), full.read()), (1, 1), "each once, the one with nothing too")
 end a_fallback_is_read_at_the_first_missing_character_and_once
 
 @test
@@ -263,7 +274,7 @@ end text_the_face_has_is_untouched_by_fallbacks
 @test
 private a_foreign_character_is_fitted_to_its_cells()
     val font = plain()
-    val spare = [keep(made([Block(0x4E00, 1000, 400), Block(0x4E01, 400, 400), Block(0xE0B0, 700, 300)]))]
+    val spare = [keep(made([Block(0x4E00, 1000, 400), Block(0x4E01, 400, 400), Block(0xE0B8, 700, 300)]))]
     var small = sheet(font, spare)
 
     // Narrower than its cells: in the middle of them.
@@ -279,9 +290,43 @@ private a_foreign_character_is_fitted_to_its_cells()
     // A separator fills its cell from edge to edge.
     var filled = sheet(font, spare)
 
-    filled.c.text_in(Rect(10, 3, 10, 20), "\u{E0B0}")
+    filled.c.text_in(Rect(10, 3, 10, 20), "\u{E0B8}")
     assert_eq(filled.ink(), (10, 19, 3))
 end a_foreign_character_is_fitted_to_its_cells
+
+@test
+private a_powerline_separator_is_drawn_to_its_cell()
+    val font = plain()
+    var p = sheet(font, [keep(made([Block(0xE0B0, 900, 100)]))])
+
+    p.c.text_in(Rect(10, 4, 10, 20), "\u{E0B0}")
+    p.c.text_in(Rect(40, 4, 10, 20), "\u{E0B2}")
+
+    val lit = (x: int, y: int) -> p.s.data()[usize(y) * usize(p.s.stride()) + 4 * usize(x) + 3] > 128
+
+    assert(lit(10, 6) && lit(18, 13) && lit(18, 14) && lit(10, 21) && !lit(18, 5) && !lit(18, 22), "points right")
+    assert(lit(49, 6) && lit(41, 13) && lit(41, 14) && lit(49, 21) && !lit(41, 5) && !lit(41, 22), "points left")
+    assert_eq(wide(&p, "\u{E0B1}"), 12, "and has a width of its own in text")
+end a_powerline_separator_is_drawn_to_its_cell
+
+@test
+private a_private_character_is_looked_for_only_where_the_program_says()
+    val font = plain()
+    val icons = made([Block(0xE700, 1000, 900), Block(0x4E00, 1000, 900)])
+    var chosen = sheet(font, [keep(icons)])
+    var found = sheet(font, [fallback_font(() -> Some(icons.view()), private_use = false)])
+
+    assert_eq((wide(&chosen, "\u{E700}"), wide(&chosen, "一")), (20, 20))
+    assert_eq((wide(&found, "\u{E700}"), wide(&found, "一")), (6, 20), "the box, though it has a sign there")
+end a_private_character_is_looked_for_only_where_the_program_says
+
+@test
+private a_letter_and_its_mark_are_looked_for_as_one_character()
+    val font = plain()
+    var p = sheet(font, [keep(made([Block(0x304B, 1000, 900), Block(0x3099, 1000, 900), Block(0x304C, 900, 900)]))])
+
+    assert_eq(wide(&p, "か\u{3099}"), 18, "が, not か and a mark beside it")
+end a_letter_and_its_mark_are_looked_for_as_one_character
 
 // ## Pictures
 
@@ -418,7 +463,7 @@ private noto() -> Buf[u8]
     for o in offsets.view() do index.u32s(o)
 
     // One lookup of one ligature: glyphs 1 and 2 are glyph 3.
-    gsub.all([1, 0, 0, 0, 10, 1, 4, 4, 0, 1, 8, 1, 14, 1, 8, 1, 1, 1, 1, 4, 3, 2, 2])
+    gsub.all([1, 0, 0, 0, 10, 1, 4, 4, 0, 1, 8, 1, 18, 1, 8, 1, 4, 3, 2, 2, 1, 1, 1])
 
     made([Block(0x1F1FA, 1200, 0), Block(0x1F1F8, 1200, 0), Block(0xF0001, 1200, 0)],
          [Named("CBDT", data), Named("CBLC", index), Named("GSUB", gsub)])
@@ -433,6 +478,7 @@ private notos_pictures_and_ligatures_are_read()
     p.c.text(Rect(0, 0, 200, 40), "🇺🇸")
     assert_eq(at_pixel(p.s, 12, 10), (0, 0, 255), "the flag, halved to its size without a seam")
     assert_eq(wide(&p, "🇺"), 24)
+    assert_eq(wide(&p, "🇸🇺"), 48, "a flag it has not is its two letters")
 end notos_pictures_and_ligatures_are_read
 
 // ## Files that are not what they say
