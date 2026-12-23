@@ -425,6 +425,32 @@ private one_missing_character_does_not_change_the_rest_of_the_run()
     assert(p.c.text_size(s"${ONLY}${ONLY}").w >= 2 * p.c.text_size(ONLY).w, "two in a row")
 end one_missing_character_does_not_change_the_rest_of_the_run
 
+// The borrowed character is leaned and thickened, and what follows it, in a face of its own, is not.
+@test
+private what_follows_a_made_character_is_drawn_as_it_should_be()
+    val s = plutovg.surface(W, H).unwrap()
+    var c = pluto_canvas(plutovg.canvas(s).unwrap(), broad(), 20.0, bold_italic = Some(narrow()))
+
+    c.push_font_style(font_style(bold = true, italic = true))
+    c.text(Rect(10, 0, 140, 40), s"${ONLY}Hill")
+
+    val w = plutovg.surface(W, H).unwrap()
+    val vg = plutovg.canvas(w).unwrap()
+    val ink = dark().ink
+
+    vg.set_font(broad(), 20.0)
+
+    val from = 10.0 + vg.text_extents(ONLY).advance
+
+    vg.rgb(fraction(ink, 16), fraction(ink, 8), fraction(ink, 0))
+    vg.set_font(narrow(), 20.0)
+    vg.fill_text("Hill", from, f32(int(broad().metrics(20.0).ascent)))
+    assert(ink_of(w) > 0, "something was drawn")
+
+    for y in 0..<H
+        for x in int(from) + 2..<W do assert_eq(alpha(s, x, y), alpha(w, x, y), s"${x},${y}")
+end what_follows_a_made_character_is_drawn_as_it_should_be
+
 // Nobody has it: the regular face's missing-character box, as regular text shows, and no crash.
 @test
 private a_character_no_face_has_still_takes_room()
