@@ -14,6 +14,12 @@ import sysl.buf.{Buf, buf}
 // `TAB_WIDTH`. That is right in a monospaced face, which is what an application gives a code editor;
 // in any other, the letters drift from the caret.
 //
+// **A span's bold or italic is on the same grid where its face is**, which is where it advances as the
+// text around it does -- every style of a monospaced family, and every style the canvas makes itself.
+// A bold face given with wider letters is measured instead: such a run takes the room its letters take,
+// what follows it on the row starts after them, and the caret, the selection and a click go by where
+// the letters are.
+//
 // **Highlighting is incremental and lazy.** Each row keeps the state it was highlighted from and the
 // state it left. An edit marks its own rows stale; a frame highlights the stale rows down to the last
 // one it shows, and a row whose new leaving state differs from what the row below was highlighted
@@ -42,12 +48,29 @@ enum Outcome derives Eq
     Cut(text: string)
     Paste
 
+// What a style is measured with, against the text around it: every letter, digit and mark of ASCII.
+private const ADVANCES: string =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"
+
 // One row's colours and the states either side of them.
 private struct Shade
     fresh: bool
     before: int
     after: int
     spans: Buf[Span]
+
+    // Where each display column starts, from the text's left edge, on a row with a run that is off the
+    // grid; empty on every other. `measured` says what it was worked out from, and is 0 on the grid.
+    edges: Buf[int] = buf()
+    measured: i64 = 0
+end Shade
+
+// Bytes `from` to `to` of a row, drawn alike: a span, or what lies between two, which has no colour.
+private struct Run
+    from: int
+    to: int
+    color: Option[u32]
+    style: FontStyle
 
 struct Editor
     doc: &Document
@@ -84,6 +107,9 @@ struct Editor
     private shades: Buf[Shade]
     private stale_from: int
     private synced: int
+
+    // What Ctrl+K last took out on a Mac: the window's, while a frame's keys are applied.
+    private held: Killed = Killed()
 
     // Where the caret is shown: brought into view on the next frame.
     reveal(*self) = self.follow = true
@@ -122,7 +148,9 @@ struct Editor
     // `text` put in place of the selection: what to do with the clipboard after a `Paste`.
     paste(*self, text: string)
         self.doc.insert(text)
+        self.held = self.held.ended()
         self.follow = true
+    end paste
 
     // The next `query` after the caret selected and shown. Whether there was one.
     find_next(*self, query: string) -> bool
@@ -141,21 +169,41 @@ struct Editor
         val down = if dy < 0 then 0 else dy / self.pitch
         val want = self.first + down
         val r = if want >= n then n - 1 else want
-        val dx = x - self.text_x
-        val col = if dx < 0 then self.left else self.left + (dx + self.cell / 2) / self.cell
+        val s = self.doc.line(r)
+        val dx = if x < self.text_x then 0 else x - self.text_x
 
-        Pos(r, column_for(self.doc.line(r), col))
+        Pos(r, column_for(s, column_nearest(self.edges(r, s), dx + self.left * self.cell, self.cell)))
     end pos_at
 
     // What one key does. **The shortcut key and an arrow go to a line's or the text's ends**, the
     // shortcut key and a letter is one of `A C X V Z`, `Shift` extends, and `Alt` or `Ctrl` with a
     // left or right arrow moves by words. Tab is two spaces and Enter keeps the indentation of the
     // line it splits.
-    press(*self, p: Press) -> Outcome
+    //
+    // **On a Mac the system's Ctrl keys are an editor's too**; `system_letter` says which. Ctrl+Y puts
+    // back what this editor's Ctrl+K took out, or any other text view's, once a frame has been drawn.
+    press(*self, p: Press) -> Outcome = self.press_on(p, COMMAND_IS_CMD)
+
+    // `press` as it is on a Mac, or as it is everywhere else.
+    private[ui] press_on(*self, p: Press, mac: bool) -> Outcome
         val d = self.doc
         val at = d.caret()
+        val letter = system_letter(p, mac)
+        val held = self.held
 
         self.follow = true
+        self.held = held.ended()
+
+        if letter == "k"
+            self.held = held.after(d.kill_line())
+            return Outcome.Handled
+
+        if letter == "y" then return self.moved(() -> d.insert(held.text))
+        if letter == "t" then return self.moved(() -> d.transpose())
+
+        system_key(letter, p.shift) match
+            Some(k) -> return self.press_on(k, mac)
+            None -> ()
 
         // **The arrows ask for ⌘ itself rather than the shortcut key**, because off a Mac the shortcut
         // key is Ctrl, and Ctrl with an arrow is a move by words there.
@@ -193,7 +241,7 @@ struct Editor
             Key.Tab -> self.moved(() -> d.insert("  "))
             Key.Enter -> self.moved(() -> d.insert("\n" + indentation(d.line(at.row), at.col)))
             _ -> Outcome.Ignored
-    end press
+    end press_on
 
     // Row `row`'s colours, highlighting down to it first if it is stale.
     spans(*self, row: int) -> Buf[Span]
@@ -314,13 +362,16 @@ struct Editor
 
         self.pointer(c, inner, mine)
         self.wheel(c, r)
-        self.keep_in_view()
+        self.keep_in_view(c)
         self.sync()
 
         val n = d.line_count()
         val last = if self.first + self.shown >= n then n - 1 else self.first + self.shown
 
         self.shade_through(last)
+
+        for row in self.first..last
+            self.settle(c, row)
 
         c.clip(r)
         c.fill(r, look.ground)
@@ -357,6 +408,8 @@ struct Editor
             d.go(to.row, to.col, c.modifiers().shift)
             self.follow = true
         elif mine
+            self.held = c.killed()
+
             for p in c.keys()
                 val o = self.press(p)
 
@@ -365,6 +418,8 @@ struct Editor
                     Outcome.Cut(_) -> (self.on_clipboard)(o)
                     Outcome.Paste -> (self.on_clipboard)(o)
                     _ -> ()
+
+            c.kill(self.held)
     end pointer
 
     // The wheel, turned in points, scrolls by whole rows and cells.
@@ -386,14 +441,22 @@ struct Editor
     end wheel
 
     // The caret brought into the rows and columns shown, if it moved since the last frame.
-    private keep_in_view(*self)
+    private keep_in_view(*self, c: *Canvas)
         val n = self.doc.line_count()
 
         if self.first >= n then self.first = n - 1
         if !self.follow then return
 
         val p = self.doc.caret()
-        val cur = display_column(self.doc.line(p.row), p.col)
+
+        // **The caret's row is coloured and measured before it is shown**, since how far along the
+        // caret is depends on how wide what is before it is drawn.
+        self.sync()
+        self.shade_through(p.row)
+        self.settle(c, p.row)
+
+        val s = self.doc.line(p.row)
+        val cur = self.x_of(self.edges(p.row, s), display_column(s, p.col)) / self.cell
 
         if p.row < self.first then self.first = p.row
         if p.row >= self.first + self.shown then self.first = p.row - self.shown + 1
@@ -402,6 +465,99 @@ struct Editor
 
         self.follow = false
     end keep_in_view
+
+    // ## Where the letters of a row are
+
+    // The style a run in `style` is drawn in: the editor's own, and what the run adds to it.
+    private over(self, c: *Canvas, style: FontStyle) -> FontStyle
+        val now = c.font_style()
+
+        FontStyle(now.bold || style.bold, now.italic || style.italic)
+    end over
+
+    // How wide `ADVANCES` is in `style`, or 0 where that is how wide it is in the text around it and
+    // the style is on the grid.
+    private advances(self, c: *Canvas, style: FontStyle) -> int
+        if style == font_style() then return 0
+
+        val plain = c.text_size(ADVANCES).w
+
+        c.push_font_style(self.over(c, style))
+
+        val own = c.text_size(ADVANCES).w
+
+        c.pop_font_style()
+        if own == plain then 0 else own
+    end advances
+
+    // Row `row`'s edges worked out, if a run of it is off the grid and they were not already worked out
+    // for this row in these faces at this size.
+    private settle(*self, c: *Canvas, row: int)
+        val at = usize(row)
+        val sh = self.shades[at]
+        var own = [0, 0, 0, 0]
+
+        for sp in sh.spans.view()
+            if sp.style != font_style() then own[sp.style.index()] = self.advances(c, sp.style)
+
+        // **The three widths and the cell, side by side in one number**: none of them is near a hundred
+        // thousand points, so no two sets of faces and sizes come out alike.
+        val wide = (i64(own[3]) * 100000 + i64(own[2])) * 100000 + i64(own[1])
+        val measured = if wide == 0 then 0 else wide * 1000 + i64(self.cell)
+
+        if measured == sh.measured then return
+
+        val edges = if measured == 0 then buf[int]() else self.edges_of(c, self.doc.line(row), sh.spans)
+
+        self.shades[at] = Shade(sh.fresh, sh.before, sh.after, sh.spans, edges, measured)
+    end settle
+
+    // Where each display column of `s` starts, and where the last one ends: a cell each, but for a run
+    // off the grid, which is measured as it is drawn.
+    private edges_of(self, c: *Canvas, s: string, spans: Buf[Span]) -> Buf[int]
+        var out: Buf[int] = buf()
+        var x = 0
+
+        out.push(0)
+
+        for r in runs_of(s, spans).view()
+            val t = spaced(s, r.from, r.to)
+            val own = self.advances(c, r.style) != 0
+            val b = t.bytes
+
+            if own then c.push_font_style(self.over(c, r.style))
+
+            var k = 0
+
+            for i in 1..b.len
+                if i == b.len || starts_char(b, i)
+                    k += 1
+                    out.push(x + (if own then c.text_x(t, i) else k * self.cell))
+
+            if own then c.pop_font_style()
+            x = out[out.len() - 1]
+
+        out
+    end edges_of
+
+    // Row `row`'s edges, or none where it is on the grid. **Edges of a text the row no longer holds are
+    // none either**, which is a row edited since the last frame.
+    private edges(self, row: int, s: string) -> Buf[int]
+        if usize(row) >= self.shades.len() then return buf()
+
+        val e = self.shades[usize(row)].edges
+
+        if int(e.len()) == display_column(s, int(s.len)) + 1 then e else buf()
+    end edges
+
+    // How far display column `col` is from the text's left edge. Past the end of a row it is cells.
+    private x_of(self, edges: Buf[int], col: int) -> int
+        val n = int(edges.len())
+
+        if n == 0 then col * self.cell
+        elif col < n then edges[usize(col)]
+        else edges[usize(n - 1)] + (col - n + 1) * self.cell
+    end x_of
 
     // The line numbers, right-aligned a cell short of the text, the caret's row's in full ink.
     private gutter(*self, c: *Canvas, r: Rect, gutter: int, last: int)
@@ -427,58 +583,81 @@ struct Editor
         val s = d.line(row)
         val a = d.sel_start()
         val b = d.sel_end()
+        val edges = self.edges(row, s)
+        val x0 = self.text_x - self.left * self.cell
 
         if a != b && row >= a.row && row <= b.row
             val lo = if row == a.row then display_column(s, a.col) else 0
             val hi = if row == b.row then display_column(s, b.col) else display_column(s, int(s.len)) + 1
 
-            c.fill(Rect(self.text_x + (lo - self.left) * self.cell, y, (hi - lo) * self.cell, self.pitch),
-                   look.selection)
+            val from = self.x_of(edges, lo)
 
-        var at = 0
+            c.fill(Rect(x0 + from, y, self.x_of(edges, hi) - from, self.pitch), look.selection)
 
-        for sp in self.shades[usize(row)].spans.view()
-            val from = if sp.from < at then at elif sp.from > int(s.len) then int(s.len) else sp.from
-            val to = if sp.to > int(s.len) then int(s.len) else sp.to
-
-            if to > from
-                if from > at then self.run(c, s, at, from, y, None)
-                self.run(c, s, from, to, y, Some(sp.color))
-                at = to
-
-        if at < int(s.len) then self.run(c, s, at, int(s.len), y, None)
+        for r in runs_of(s, self.shades[usize(row)].spans).view()
+            self.run(c, s, r, y, edges)
 
         if mine && row == d.caret().row
-            val x = self.text_x + (display_column(s, d.caret().col) - self.left) * self.cell
+            val x = x0 + self.x_of(edges, display_column(s, d.caret().col))
 
             c.fill(Rect(x, y, EDITOR_CARET_W, self.pitch), look.ink)
     end row
 
-    // Bytes `from` to `to` of `s`, tabs shown as spaces, cut to the columns on screen. A run of only
-    // blanks draws nothing.
-    private run(*self, c: *Canvas, s: string, from: int, to: int, y: int, color: Option[u32])
-        val x0 = display_column(s, from)
-        val shown = s[usize(from)..<usize(to)].replace_all("\t", "    ")
-        val w = display_column(s, to) - x0
-        val skip = if self.left > x0 then self.left - x0 else 0
-        val room = self.left + self.cols + 1 - x0 - skip
+    // One run of `s`, tabs shown as spaces, cut to the columns on screen. A run of only blanks draws
+    // nothing.
+    private run(*self, c: *Canvas, s: string, r: Run, y: int, edges: Buf[int])
+        val col = display_column(s, r.from)
+        val w = display_column(s, r.to) - col
+        val (skip, n) = self.seen(edges, col, w)
 
-        if skip >= w || room <= 0 then return
+        if n <= 0 then return
 
-        val n = if w - skip > room then room else w - skip
-        val part = cells(shown, skip, n)
+        val part = cells(spaced(s, r.from, r.to), skip, n)
 
         if part.trim().len == 0 then return
 
-        val at = Rect(self.text_x + (x0 + skip - self.left) * self.cell, y, n * self.cell, self.pitch)
+        // **A slanted run is given a cell more than it advances**, because text is cut to the rectangle
+        // it is drawn in and the last letter of such a run leans out past where the next one starts.
+        val from = self.x_of(edges, col + skip)
+        val wide = self.x_of(edges, col + skip + n) - from + (if r.style.italic then self.cell else 0)
+        val at = Rect(self.text_x - self.left * self.cell + from, y, wide, self.pitch)
+        val styled = r.style != font_style()
 
-        color match
+        if styled then c.push_font_style(self.over(c, r.style))
+
+        r.color match
             Some(k) ->
                 c.ink(k)
                 c.text(at, part)
                 c.unink()
             None -> c.text(at, part)
+
+        if styled then c.pop_font_style()
     end run
+
+    // Which of the `w` display columns from `col` on are on screen: how many come before them, and how
+    // many there are.
+    private seen(self, edges: Buf[int], col: int, w: int) -> (int, int)
+        if edges.len() == 0
+            val skip = if self.left > col then self.left - col else 0
+            val room = self.left + self.cols + 1 - col - skip
+
+            return (skip, if w - skip > room then room else w - skip)
+
+        val lo = self.left * self.cell
+        val hi = (self.left + self.cols + 1) * self.cell
+        var skip = 0
+
+        while skip < w && self.x_of(edges, col + skip + 1) <= lo
+            skip += 1
+
+        var n = 0
+
+        while skip + n < w && self.x_of(edges, col + skip + n) < hi
+            n += 1
+
+        (skip, n)
+    end seen
 
     // Where the rows shown sit in the whole text, when there is more of it than fits.
     private scrollbar(*self, c: *Canvas, r: Rect)
@@ -517,6 +696,42 @@ code_editor(doc: &Document, id: int, width: int = 640, rows: int = 24,
 // ## Helpers
 
 private stale_shade() -> Shade = Shade(false, 0, 0, buf())
+
+// `s` as the runs it is drawn in, end to end: each span bounded to the row and to where the one before
+// it ended, and what no span covers.
+private runs_of(s: string, spans: Buf[Span]) -> Buf[Run]
+    val n = int(s.len)
+    var out: Buf[Run] = buf()
+    var at = 0
+
+    for sp in spans.view()
+        val from = if sp.from < at then at elif sp.from > n then n else sp.from
+        val to = if sp.to > n then n else sp.to
+
+        if to > from
+            if from > at then out.push(Run(at, from, None, font_style()))
+            out.push(Run(from, to, Some(sp.color), sp.style))
+            at = to
+
+    if at < n then out.push(Run(at, n, None, font_style()))
+    out
+end runs_of
+
+// Bytes `from` to `to` of `s` with every tab as the spaces it is shown as.
+private spaced(s: string, from: int, to: int) -> string = s[usize(from)..<usize(to)].replace_all("\t", "    ")
+
+// The display column whose start is nearest `x`, by a row's edges, or by cells of `cell` where it has
+// none. The right-hand one on a tie.
+private column_nearest(edges: Buf[int], x: int, cell: int) -> int
+    val n = int(edges.len())
+
+    if n == 0 then return (x + cell / 2) / cell
+
+    for k in 0..<n - 1
+        if 2 * x < edges[usize(k)] + edges[usize(k + 1)] then return k
+
+    n - 1
+end column_nearest
 
 // How many digits `n` is written with, and never fewer than three, so a short file's numbers do not
 // shift the text when it grows past nine lines.

@@ -1,0 +1,256 @@
+module sh.sysl.ui
+@tests
+
+// The Ctrl keys every text view on a Mac answers. The rules take the platform as an argument, so both
+// sides of it are run wherever the tests are.
+
+private val BOX: Rect = Rect(0, 0, 300, 100)
+
+private ctrl(t: string, shift: bool = false) -> Press = press(Key.Typed(t), shift = shift, ctrl = true)
+
+private at(i: usize) -> Selection = Selection(i, i)
+
+// One key in an area on a Mac, with nothing killed before it.
+private area(s: string, sel: Selection, p: Press) -> Edited = with_kills(s, sel, p, true, Killed(), true).0
+
+private field(s: string, sel: Selection, p: Press) -> Edited = with_kills(s, sel, p, false, Killed(), true).0
+
+// ## A field and an area
+
+@test
+private the_motions_are_the_named_keys()
+    val s = "one\ntwo\nsix"
+
+    assert(area(s, at(6), ctrl("a")) == Edited(s, at(4)), "the line's start")
+    assert(area(s, at(5), ctrl("e")) == Edited(s, at(7)), "the line's end")
+    assert(area(s, at(5), ctrl("f")) == Edited(s, at(6)))
+    assert(area(s, at(5), ctrl("b")) == Edited(s, at(4)), "one character, not the word Ctrl+Left moves by")
+    assert(area(s, at(5), ctrl("n")) == Edited(s, at(9)))
+    assert(area(s, at(5), ctrl("p")) == Edited(s, at(1)))
+    assert(area(s, at(5), ctrl("A", shift = true)) == Edited(s, Selection(5, 4)), "Shift extends")
+    assert(area(s, at(5), ctrl("E", shift = true)) == Edited(s, Selection(5, 7)))
+    assert(area(s, Selection(4, 6), ctrl("f")) == Edited(s, at(6)), "a selection collapses to its end")
+
+    assert(field("hello", at(3), ctrl("a")) == Edited("hello", at(0)))
+    assert(field("hello", at(3), ctrl("e")) == Edited("hello", at(5)))
+    assert(field("hello", at(3), ctrl("n")) == Edited("hello", at(3)), "a field has one line")
+end the_motions_are_the_named_keys
+
+@test
+private the_two_deletes()
+    assert(field("héllo", at(3), ctrl("h")) == Edited("hllo", at(1)), "a whole character back")
+    assert(field("héllo", at(1), ctrl("d")) == Edited("hllo", at(1)), "and forward")
+    assert(field("hello", Selection(4, 1), ctrl("d")) == Edited("ho", at(1)), "a selection goes whole")
+    assert(field("hello", at(5), ctrl("d")) == Edited("hello", at(5)))
+    assert(field("", at(0), ctrl("h")) == Edited("", at(0)))
+end the_two_deletes
+
+@test
+private a_kill_takes_the_rest_of_the_line_and_then_its_break()
+    assert(area("one\ntwo", at(1), ctrl("k")) == Edited("o\ntwo", at(1)))
+    assert(area("o\ntwo", at(1), ctrl("k")) == Edited("otwo", at(1)), "at the end, the line break")
+    assert(area("one", at(3), ctrl("k")) == Edited("one", at(3)), "at the text's end, nothing")
+    assert(area("one two", Selection(5, 1), ctrl("k")) == Edited("owo", at(1)), "a selection instead of the line")
+end a_kill_takes_the_rest_of_the_line_and_then_its_break
+
+// **Kills in a row are one piece of text and any other key ends the row**, a motion included.
+@test
+private a_yank_puts_back_what_the_last_kills_took()
+    val k = ctrl("k")
+    val y = ctrl("y")
+    val (e, held) = all_with_kills("one\ntwo\nsix", at(0), [k, k, k], true, Killed(), true)
+
+    assert(e == Edited("\nsix", at(0)))
+    assert_eq(held.text, "one\ntwo")
+
+    val (back, _) = all_with_kills(e.text, e.sel, [ctrl("n"), y, y], true, held, true)
+
+    assert_eq(back.text, "\none\ntwoone\ntwosix", "a yank does not use it up")
+
+    val (f, last) = all_with_kills("ab\ncd", at(0), [k, ctrl("f"), k], true, Killed(), true)
+
+    assert_eq(f.text, "\n")
+    assert_eq(last.text, "cd", "the motion between them starts a new one")
+
+    val (g, kept) = all_with_kills("ab", at(0), [k, k, k], true, Killed(), true)
+
+    assert_eq(g.text + "|" + kept.text, "|ab", "a kill of nothing loses nothing")
+    assert(with_kills("abcd", Selection(1, 3), y, false, Killed("X\nY"), true).0 == Edited("aX Yd", at(4)),
+           "over a selection, and a field takes no line break")
+    assert(with_kills("abcd", Selection(1, 3), y, false, Killed(), true).0 == Edited("abcd", Selection(1, 3)),
+           "with nothing killed it does nothing, the selection kept")
+end a_yank_puts_back_what_the_last_kills_took
+
+@test
+private a_transpose_swaps_across_the_caret()
+    assert(area("abcd", at(2), ctrl("t")) == Edited("acbd", at(3)))
+    assert(area("abcd", at(4), ctrl("t")) == Edited("abdc", at(4)), "at the end, the last two")
+    assert(area("ab\ncd", at(2), ctrl("t")) == Edited("ba\ncd", at(2)), "a line's end is an end")
+    assert(area("aé🔎", at(1), ctrl("t")) == Edited("éa🔎", at(3)), "whole characters")
+
+    for (s, i) in [("abcd", 0usize), ("a", 1usize), ("", 0usize), ("ab\ncd", 3usize), ("ab\n", 3usize), ("ab\nc", 4usize)]
+        assert(area(s, at(i), ctrl("t")) == Edited(s, at(i)), s"no pair in '${s}' at ${i}")
+
+    assert(area("abcd", Selection(1, 2), ctrl("t")) == Edited("abcd", Selection(1, 2)), "nor with a selection")
+end a_transpose_swaps_across_the_caret
+
+@test
+private they_are_a_macs_alone_and_ctrls_alone()
+    for t in ["a", "e", "k", "f", "b", "n", "p", "d", "h", "t", "y"]
+        val was = Edited("a\nbcd\ne", at(4))
+
+        assert(with_kills(was.text, was.sel, ctrl(t), true, Killed("Z"), false).0 == was, "elsewhere: " + t)
+        assert(with_kills(was.text, was.sel, ctrl(t), true, Killed("Z"), true).0 != was, "on a Mac: " + t)
+
+        for p in [press(Key.Typed(t), ctrl = true, alt = true), press(Key.Typed(t), ctrl = true, cmd = true),
+                  press(Key.Typed(t), alt = true), press(Key.Typed(t), cmd = true)]
+            assert(with_kills(was.text, was.sel, p, true, Killed("Z"), true).0 == was, "another chord: " + t)
+
+    assert(with_kills("ab", at(1), ctrl("o"), true, Killed("Z"), true).0 == Edited("ab", at(1)), "nor any letter")
+end they_are_a_macs_alone_and_ctrls_alone
+
+#if macos
+// What a field kills, an editor yanks, and the reverse: the window holds one.
+@test
+private a_line_killed_in_one_view_is_yanked_into_another()
+    val s = signal("hello")
+    val d = document("one\ntwo")
+    val e = code_editor(d, 2)
+    var c = recorder()
+
+    c.take_focus(1)
+    c.key(ctrl("k"))
+    render(text_field(s, 1), &c, BOX)
+    assert_eq(s.read(), "")
+
+    c.take_focus(2)
+    c.key(ctrl("y"))
+    c.key(ctrl("e"))
+    c.key(ctrl("k"))
+    render(e, &c, BOX)
+    assert_eq(d.text(), "helloonetwo")
+    assert_eq(c.killed().text, "\n", "a kill in another view starts over")
+
+    c.take_focus(1)
+    c.key(ctrl("y"))
+    render(text_area(s, 1), &c, BOX)
+    assert_eq(s.read(), "\n")
+end a_line_killed_in_one_view_is_yanked_into_another
+
+// **Two kills with a press between them are two kills**, though no key came between.
+@test
+private a_press_ends_a_run_of_kills()
+    val s = signal("ab\ncd")
+    var c = recorder()
+
+    c.take_focus(1)
+    c.key(ctrl("k"))
+    render(text_area(s, 1), &c, BOX)
+    c.key(ctrl("k"))
+    render(text_area(s, 1), &c, BOX)
+    assert_eq(c.killed().text, "ab\n", "a frame between them does not end it")
+
+    c.point(50, 10, true)
+    render(text_area(s, 1), &c, BOX)
+    c.point(50, 10, false)
+    c.key(ctrl("a"))
+    c.key(ctrl("k"))
+    render(text_area(s, 1), &c, BOX)
+    assert_eq(c.killed().text, "cd")
+end a_press_ends_a_run_of_kills
+#endif
+
+// **A view that reads the keys itself has the chord as it was pressed**, which is a terminal.
+@test
+private a_view_that_takes_the_keys_has_them_untouched()
+    val seen = signal("")
+    var c = recorder()
+
+    c.take_focus(1)
+    c.key(ctrl("a"))
+    c.key(ctrl("k"))
+    render(PointerReader((c, r) ->
+        for p in c.keys()
+            p.key match
+                Key.Typed(t) -> if p.ctrl && !p.is_text then seen.set(seen.read() + "^" + t)
+                _ -> seen.set(seen.read() + "?")), &c, BOX)
+    assert_eq(seen.read(), "^a^k")
+    assert(c.killed() == Killed())
+end a_view_that_takes_the_keys_has_them_untouched
+
+// ## The code editor
+
+@test
+private the_editor_answers_them_too()
+    val d = document("one two\nthree\nsix")
+    val e = code_editor(d, 1)
+
+    d.go(1, 2)
+    assert(e.press_on(ctrl("a"), true) == Outcome.Handled)
+    assert(d.caret() == Pos(1, 0))
+    e.press_on(ctrl("e"), true)
+    assert(d.caret() == Pos(1, 5))
+    e.press_on(ctrl("b"), true)
+    assert(d.caret() == Pos(1, 4), "a character, not a word")
+    e.press_on(ctrl("p"), true)
+    assert(d.caret() == Pos(0, 4))
+    e.press_on(ctrl("n"), true)
+    e.press_on(ctrl("f"), true)
+    assert(d.caret() == Pos(1, 5))
+    e.press_on(ctrl("A", shift = true), true)
+    assert_eq(d.selected(), "three")
+    e.press_on(ctrl("d"), true)
+    assert_eq(d.text(), "one two\n\nsix")
+    e.press_on(ctrl("h"), true)
+    assert_eq(d.text(), "one two\nsix", "back over the line break")
+    assert(d.caret() == Pos(0, 7))
+    e.press_on(ctrl("t"), true)
+    assert_eq(d.line(0), "one tow")
+    d.undo()
+    assert_eq(d.line(0), "one two", "one undo step")
+end the_editor_answers_them_too
+
+@test
+private the_editor_kills_and_yanks()
+    val d = document("one\r\ntwo\r\nsix")
+    val e = code_editor(d, 1)
+
+    e.press_on(ctrl("y"), true)
+    assert(!d.can_undo(), "nothing to yank is no edit")
+    d.go(0, 1)
+
+    for _ in 0..<3
+        e.press_on(ctrl("k"), true)
+
+    assert_eq(d.text(), "o\r\nsix")
+    e.press_on(ctrl("e"), true)
+    e.press_on(ctrl("y"), true)
+    assert_eq(d.text(), "one\r\ntwo\r\nsix", "the breaks between them come back as the text's own")
+    assert(d.caret() == Pos(1, 3))
+
+    d.go(2, 3)
+    e.press_on(ctrl("k"), true)
+    assert_eq(d.text(), "one\r\ntwo\r\nsix", "nothing after the last line")
+
+    d.select_range(Pos(0, 1), Pos(1, 1))
+    e.press_on(ctrl("k"), true)
+    assert_eq(d.text(), "owo\r\nsix")
+    e.paste("-")
+    e.press_on(ctrl("k"), true)
+    e.press_on(ctrl("y"), true)
+    assert_eq(d.text(), "o-wo\r\nsix", "a paste ends the run of kills")
+end the_editor_kills_and_yanks
+
+@test
+private the_editor_leaves_them_alone_elsewhere()
+    val d = document("one\ntwo")
+    val e = code_editor(d, 1)
+
+    d.go(1, 1)
+    for t in ["e", "k", "f", "b", "n", "p", "d", "h", "t", "y"]
+        assert(e.press_on(ctrl(t), false) == Outcome.Ignored, t)
+
+    assert_eq(d.text(), "one\ntwo")
+    assert(d.caret() == Pos(1, 1))
+    assert(e.press_on(press(Key.Typed("k"), ctrl = true, alt = true), true) == Outcome.Ignored, "nor another chord")
+end the_editor_leaves_them_alone_elsewhere

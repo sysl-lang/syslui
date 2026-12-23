@@ -195,7 +195,10 @@ private typing(c: *Canvas, s: string, inner: Rect, multiline: bool) -> (Edited, 
 
         return (Edited(s, Selection(at, at)), false)
 
-    (apply_all(s, sel, c.keys(), multiline), true)
+    val (e, held) = all_with_kills(s, sel, c.keys(), multiline, c.killed())
+
+    c.kill(held)
+    (e, true)
 end typing
 
 // The height of a line to divide by. A canvas that cannot measure answers zero, and a field drawn on

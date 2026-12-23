@@ -592,6 +592,11 @@ inserts and scrolls to the caret.)
   edit re-highlights its own rows, and the rows below only while the state leaving a row changes — so
   typing inside a line costs one row, and opening a block comment runs no further than the last row
   shown. This package ships `plain_highlighter()`, which colours nothing; a grammar lives elsewhere.
+- **A `Span` is a colour and a style**: `Span(from, to, color)` is regular and
+  `Span(from, to, color, font_style(bold = true))` is not, the style adding to the one the editor is
+  drawn in. Every style of a monospaced family, and every one the canvas makes itself, stays on the
+  grid. A bold face given with wider letters is measured: the run takes the room its letters take, and
+  the caret, the selection and a click go by where they are.
 
 ## Spacing
 
@@ -780,6 +785,17 @@ for p in c.keys()
 **Behaviour change:** a text field, an area and `apply` used to insert the letter of any chord that
 reached them, a `c` for a Ctrl+C no `on_event` had taken; now they leave the text as it was. The code
 editor did that for its shortcut key and does it now for all three modifiers.
+
+**On a Mac a field, an area and the code editor answer the system's own Ctrl keys**: A and E to the
+line's ends, F B N P for the arrows (Shift extends), D and H to delete forward and back, K to kill to
+the line's end and, there, the line break, Y to yank it back, T to transpose. Kills in a row are one
+piece of text, and the window holds one, `c.killed()`, so a line killed in a field is yanked into an
+editor. The clipboard is not touched. They are read where a key becomes an edit, so a view with its own
+use for Ctrl, a terminal, has the chord as it was pressed, and so has an application's `on_event`.
+Elsewhere Ctrl is the shortcut key and none of them is read.
+
+**Behaviour change:** on a Mac `editor.press` answers `Handled` for those letters where it answered
+`Ignored`, and `apply` edits by them.
 
 Two `Canvas` members are for a view that is typed at but is not a text field, a terminal first:
 

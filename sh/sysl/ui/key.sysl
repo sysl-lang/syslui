@@ -183,6 +183,10 @@ struct Keyboard
     asked_meta: int
     meta: int
 
+    // What Ctrl+K last took out of a text on a Mac. **One for the window rather than one a view**, so
+    // that a line killed in one field is yanked into another.
+    kill: Killed = Killed()
+
     // The view `id` wants Alt as Meta while it has the keyboard. Asked by any other, it is not heard.
     want_meta(*self, id: int)
         if id == self.focus then self.asked_meta = id
@@ -216,6 +220,7 @@ struct Keyboard
             self.tap_y = y
             self.fresh = true
             self.count = 1
+            self.kill = self.kill.ended()
 
         self.was_down = down
     end moved
@@ -236,6 +241,7 @@ struct Keyboard
         if self.focus != id
             self.focus = id
             self.sel = nothing_selected()
+            self.kill = self.kill.ended()
 
     // Where the focused view's caret is now.
     edit(*self, sel: Selection) = self.sel = sel

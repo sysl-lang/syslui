@@ -1,0 +1,237 @@
+module sh.sysl.ui
+@tests
+
+import sh.sysl.plutovg
+import sysl.buf.{Buf, buf}
+
+// A code editor's runs in bold and italic, and where the caret, the selection and a click are on a row
+// that has them. The gutter is five cells of eight, so the text starts at 40.
+
+private const INK: u32 = 0xC4A0FB
+
+private val R: Rect = Rect(0, 0, 300, 64)
+
+private val BOLD: FontStyle = FontStyle(true, false)
+private val ITALIC: FontStyle = FontStyle(false, true)
+
+// The same spans on every row.
+private struct Fixed
+    spans: Buf[Span]
+
+impl LineHighlighter for Fixed
+    initial(*self) -> int = 0
+
+    highlight(*self, line: string, state: int) -> Highlighted = Highlighted(self.spans, 0)
+
+private styled(d: &Document, from: int, to: int, style: FontStyle) -> &Editor
+    var spans: Buf[Span] = buf()
+
+    spans.push(Span(from, to, INK, style))
+    code_editor(d, 1, highlighter = Fixed(spans))
+end styled
+
+// A focused frame of `e` on a recorder whose bold is `wider` points wider a letter.
+private frame_of(e: &Editor, wider: int, r: Rect = R) -> Recorder
+    var c = recorder()
+
+    c.bold_w = wider
+    c.take_focus(1)
+    e.paint(&c, r)
+    c
+end frame_of
+
+private has(c: &Recorder, line: string) = assert(c.dump().contains(line + "\n"), line + s" in\n${c.dump()}")
+
+// The caret's rectangle on the first row, by where it is.
+private caret_at(c: &Recorder, x: int) = has(c, s"fill ${x},0 2x16 #${dark().ink}")
+
+// ## On the grid
+
+@test
+private a_span_without_a_style_is_the_regular_one()
+    assert(Span(1, 2, INK) == Span(1, 2, INK, font_style()))
+    assert(Span(1, 2, INK) != Span(1, 2, INK, BOLD), "two styles are two spans")
+
+    val e = styled(document("one two"), 0, 3, font_style())
+
+    has(frame_of(e, 3), "text 40,0 24x16 'one'")
+end a_span_without_a_style_is_the_regular_one
+
+@test
+private a_run_is_drawn_in_its_style_on_the_grid()
+    val c = frame_of(styled(document("one two"), 0, 3, BOLD), 0)
+
+    has(c, "text 40,0 24x16 'one' bold")
+    has(c, "text 64,0 32x16 ' two'")
+
+    val it = frame_of(styled(document("one two"), 4, 7, ITALIC), 0)
+
+    has(it, "text 40,0 32x16 'one '")
+    has(it, "text 72,0 32x16 'two' italic")
+    has(frame_of(styled(document("one two"), 0, 3, FontStyle(true, true)), 0), "text 40,0 32x16 'one' bold italic")
+end a_run_is_drawn_in_its_style_on_the_grid
+
+// **It adds to the editor's own**, which `.bold()` around it sets.
+@test
+private a_style_adds_to_the_one_the_editor_is_in()
+    var c = recorder()
+
+    styled(document("one two"), 0, 3, ITALIC).bold().paint(&c, R)
+    has(c, "text 40,0 32x16 'one' bold italic")
+    has(c, "text 64,0 32x16 ' two' bold")
+    assert(c.font_style() == font_style(), "nothing is left in force")
+end a_style_adds_to_the_one_the_editor_is_in
+
+// ## Off it
+
+// Bold letters of eleven where the rest are eight: `one` is 33 wide and what follows starts after it.
+@test
+private a_wider_bold_moves_what_follows_it()
+    val c = frame_of(styled(document("one two"), 0, 3, BOLD), 3)
+
+    has(c, "text 40,0 33x16 'one' bold")
+    has(c, "text 73,0 32x16 ' two'")
+    has(frame_of(styled(document("\tone two"), 0, 4, BOLD), 3), "text 40,0 77x16 '    one' bold")
+end a_wider_bold_moves_what_follows_it
+
+@test
+private the_caret_is_between_the_letters_of_a_wider_bold()
+    val d = document("a one two")
+    val e = styled(d, 2, 5, BOLD)
+
+    for (col, x) in [(0, 40), (2, 56), (3, 67), (4, 78), (5, 89), (6, 97), (9, 121)]
+        d.go(0, col)
+        caret_at(frame_of(e, 3), x)
+
+    d.go(0, 3)
+    caret_at(frame_of(e, 0), 64)
+    caret_at(frame_of(e, 3), 67)
+end the_caret_is_between_the_letters_of_a_wider_bold
+
+@test
+private a_selection_covers_the_letters_of_a_wider_bold()
+    val d = document("a one two\nb")
+    val e = styled(d, 2, 5, BOLD)
+
+    d.select_range(Pos(0, 3), Pos(0, 6))
+    has(frame_of(e, 3), s"fill 67,0 30x16 #${dark().selection}")
+    d.select_range(Pos(0, 3), Pos(1, 1))
+    has(frame_of(e, 3), s"fill 67,0 62x16 #${dark().selection}")
+    has(frame_of(e, 3), s"fill 40,16 8x16 #${dark().selection}")
+end a_selection_covers_the_letters_of_a_wider_bold
+
+@test
+private a_click_lands_between_the_letters_of_a_wider_bold()
+    val e = styled(document("a one two"), 2, 5, BOLD)
+
+    frame_of(e, 3)
+    for (x, col) in [(0, 0), (40, 0), (55, 2), (61, 2), (62, 3), (72, 3), (73, 4), (83, 4), (84, 5), (92, 5), (93, 6),
+                     (117, 9), (290, 9)]
+        assert_eq(e.pos_at(x, 5).col, col, s"at ${x}")
+
+    e.doc.go(0, 0)
+    e.press(typed("xx"))
+    assert_eq(e.pos_at(62, 5).col, 3, "a row edited since goes by cells until it is drawn")
+end a_click_lands_between_the_letters_of_a_wider_bold
+
+// **A face of the wrong width is measured by character and tab, not by byte.**
+@test
+private a_wider_bold_of_whole_characters()
+    val d = document("é\tx")
+    val e = styled(d, 0, 4, BOLD)
+
+    d.go(0, 2)
+    caret_at(frame_of(e, 3), 40 + 2 * 11)
+    d.go(0, 3)
+    caret_at(frame_of(e, 3), 40 + 6 * 11)
+    assert_eq(e.pos_at(40 + 6 * 11, 5).col, 3)
+    assert_eq(e.pos_at(40 + 2 * 11 + 5, 5).col, 2)
+end a_wider_bold_of_whole_characters
+
+// Thirty letters of eleven are not thirty cells, so an editor of thirty-two scrolls to show their end.
+@test
+private a_caret_past_a_wider_bold_is_scrolled_to()
+    val d = document("012345678901234567890123456789")
+    val e = styled(d, 0, 30, BOLD)
+    val r = Rect(0, 0, 40 + 33 * 8, 64)
+
+    frame_of(e, 0, r)
+    d.go(0, 30)
+    e.reveal()
+    frame_of(e, 0, r)
+    assert_eq(e.first_column(), 0, "on the grid it fits")
+    e.reveal()
+
+    val c = frame_of(e, 3, r)
+
+    assert_eq(e.first_column(), 41 - 32 + 1, "330 points in, the 41st cell")
+    caret_at(c, 40 + 330 - 80)
+
+    // The first letter shown is the one the left edge cuts, 77 points in, and it is drawn there.
+    has(c, "text 37,0 253x16 '78901234567890123456789' bold")
+    assert_eq(e.pos_at(40, 5).col, 7)
+end a_caret_past_a_wider_bold_is_scrolled_to
+
+// **A change of face or size is measured again**, though the row has not changed.
+@test
+private a_row_is_measured_again_in_another_face()
+    val d = document("one two")
+    val e = styled(d, 0, 3, BOLD)
+
+    d.go(0, 7)
+    caret_at(frame_of(e, 3), 40 + 33 + 32)
+    caret_at(frame_of(e, 5), 40 + 39 + 32)
+    caret_at(frame_of(e, 0), 40 + 56)
+end a_row_is_measured_again_in_another_face
+
+// ## With real faces
+
+private face_of(paths: []const string) -> &plutovg.Font
+    for p in paths
+        plutovg.font(p) match
+            Some(f) -> return f
+            None -> ()
+
+    panic("no test font")
+end face_of
+
+private sans() -> &plutovg.Font =
+    face_of(["/System/Library/Fonts/Supplemental/Arial.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"])
+
+private sans_bold() -> &plutovg.Font =
+    face_of(["/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"])
+
+// **Every boundary of a bold word is where that face puts it**, by the canvas's own measure.
+@test
+private a_click_and_a_letter_agree_in_a_real_bold()
+    val s = "Hillside"
+    val e = styled(document(s), 0, 8, BOLD)
+    val vg = plutovg.canvas(plutovg.surface(400, 64).unwrap()).unwrap()
+    var c = pluto_canvas(vg, sans(), 20.0, bold = Some(sans_bold()))
+
+    e.paint(&c, Rect(0, 0, 400, 64))
+
+    val text_x = 5 * c.text_size("M").w
+
+    c.push_font_style(BOLD)
+    for i in 0..8
+        assert_eq(e.pos_at(text_x + c.text_x(s, usize(i)), 5).col, i, s"after ${i}")
+
+    c.pop_font_style()
+end a_click_and_a_letter_agree_in_a_real_bold
+
+// A style the canvas makes advances as the regular face does, so nothing about the row moves.
+@test
+private a_made_bold_stays_on_the_grid()
+    val e = styled(document("one two"), 0, 3, BOLD)
+    val vg = plutovg.canvas(plutovg.surface(400, 64).unwrap()).unwrap()
+    var c = pluto_canvas(vg, sans(), 20.0)
+
+    e.paint(&c, Rect(0, 0, 400, 64))
+
+    val m = c.text_size("M").w
+
+    for i in 0..7
+        assert_eq(e.pos_at((5 + i) * m, 5).col, i)
+end a_made_bold_stays_on_the_grid

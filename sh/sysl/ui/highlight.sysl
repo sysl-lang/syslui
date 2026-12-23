@@ -15,11 +15,15 @@ import sysl.buf.{Buf, buf}
 // TextMate one lives in a package of its own, so a program that wants an editor does not link a
 // regular expression engine to get one.
 
-// A run of a row drawn in one colour: bytes `from` up to `to`.
+// A run of a row drawn in one colour and one style: bytes `from` up to `to`.
+//
+// **The style adds to the one the editor is drawn in**, as `.bold()` does, so the regular one -- which
+// is what a span that names none has -- leaves the run as the text around it.
 struct Span derives Eq
     from: int
     to: int
     color: u32
+    style: FontStyle = font_style()
 
 // What one row came out as: its coloured runs, in order and not overlapping, and the state after it.
 // A byte no span covers is drawn in the theme's ink.

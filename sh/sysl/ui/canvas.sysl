@@ -399,6 +399,12 @@ trait Canvas
     // Put it somewhere else, which is what a key or a click in the focused view does.
     edit(*self, sel: Selection) = ()
 
+    // What Ctrl+K last took out of a text on a Mac, and what it holds now. A view with a text of its own
+    // hands it to its rules and puts back what they answer. The default is a canvas that holds nothing,
+    // on which Ctrl+Y does nothing.
+    killed(*self) -> Killed = Killed()
+    kill(*self, k: Killed) = ()
+
     // Forget the keys this frame delivered, and the wheel nobody took. **`render` calls it, and
     // nothing else should**: a key belongs to exactly one frame, and where a frame ends is the one
     // thing a canvas cannot see.
@@ -668,6 +674,10 @@ struct Recorder
 
     // How long the pointer has rested on something with a tooltip. See `Tips`.
     tips: Tips
+
+    // How much wider than `char_w` a bold byte is, at the base size. A test sets it to stand for a face
+    // whose bold is a wider cut; at zero every style advances alike, as a monospaced family's do.
+    bold_w: int = 0
 
     // The shape the last frame `render` finished asked for under the pointer.
     shape(*self) -> Cursor = self.shapes.now
@@ -975,6 +985,10 @@ impl Canvas for Recorder
 
     override edit(*self, sel: Selection) = self.board.edit(sel)
 
+    override killed(*self) -> Killed = self.board.kill
+
+    override kill(*self, k: Killed) = self.board.kill = k
+
     override keys_done(*self)
         self.board.reset()
         self.hold.settle()
@@ -993,7 +1007,8 @@ impl Canvas for Recorder
         self.anim.at(self.placed(r), slot, target, rate)
 
     text_size(*self, s: string) -> Size =
-        Size(int(s.len) * self.scaled(self.char_w), self.scaled(self.line_h))
+        Size(int(s.len) * self.scaled(self.char_w + (if self.font_style().bold then self.bold_w else 0)),
+             self.scaled(self.line_h))
 
     hit(*self, r: Rect, f: &Fn() -> unit)
         val at = self.placed(r)

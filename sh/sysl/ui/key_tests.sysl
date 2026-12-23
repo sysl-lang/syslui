@@ -24,7 +24,7 @@ end text_is_typed_with_no_modifier_but_shift
 // nobody took is not something the person typed.
 @test
 private a_chord_changes_nothing_in_a_field()
-    val chords = [press(Key.Typed("a"), ctrl = true), press(Key.Typed("e"), ctrl = true, shift = true),
+    val chords = [press(Key.Typed("s"), ctrl = true), press(Key.Typed("w"), ctrl = true, shift = true),
                   press(Key.Typed("k"), alt = true), press(Key.Typed("v"), cmd = true)]
 
     for p in chords
@@ -41,20 +41,21 @@ private a_chord_among_letters_is_skipped_in_a_painted_field()
 
     c.take_focus(1)
     c.key(typed("x"))
-    c.key(press(Key.Typed("a"), ctrl = true))
+    c.key(press(Key.Typed("s"), ctrl = true))
     c.key(typed("y"))
     render(text_field(s, 1), &c, BOX)
     assert_eq(s.read(), "xy")
 end a_chord_among_letters_is_skipped_in_a_painted_field
 
-// **The other platform's modifier is no shortcut**: on a Mac Ctrl+A neither selects everything, as ⌘A
-// does, nor types an `a`, and elsewhere the Windows key is the same.
+// **The other platform's modifier is no shortcut**: on a Mac Ctrl+C neither copies, as ⌘C does, nor
+// types a `c`, and elsewhere the Windows key is the same. The Ctrl letters a Mac itself has a use for
+// are in `mac_key_tests.sysl`.
 @test
 private the_editor_ignores_the_key_that_is_not_the_shortcut()
     val d = document("hello")
     val e = code_editor(d, 1)
 
-    for t in ["a", "c", "x", "v", "z", "e", "k"]
+    for t in ["c", "x", "v", "z", "s", "w"]
         val p = press(Key.Typed(t), ctrl = COMMAND_IS_CMD, cmd = !COMMAND_IS_CMD)
 
         assert(e.press(p) == Outcome.Ignored, t)

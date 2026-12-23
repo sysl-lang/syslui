@@ -218,6 +218,36 @@ struct Document
         if self.point == self.mark then self.horizontal(direction, true)
         self.insert("")
 
+    // From the caret to the end of its row taken out, or at the row's end the line break, or the
+    // selection when there is one: a Mac's Ctrl+K. Answers what went, `""` at the end of the text.
+    kill_line(*self) -> string
+        if self.point == self.mark
+            val p = self.point
+
+            if p.col < int(self.line(p.row).len) then self.go(p.row, LINE_END, true)
+            elif p.row + 1 < self.line_count() then self.go(p.row + 1, 0, true)
+
+        val gone = self.selected()
+
+        self.insert("")
+        gone
+    end kill_line
+
+    // The characters either side of the caret swapped and the caret left after them, or at the row's end
+    // the two before it: a Mac's Ctrl+T. Nothing with a selection, or at the row's start.
+    transpose(*self)
+        if self.point != self.mark then return
+
+        val p = self.point
+        val s = self.line(p.row)
+
+        pair_at(s, usize(p.col)) match
+            Some((a, b, c)) ->
+                self.select_range(Pos(p.row, int(a)), Pos(p.row, int(c)))
+                self.insert(s[b..<c] + s[a..<b])
+            None -> ()
+    end transpose
+
     // The last edit taken back, or nothing when there is none.
     undo(*self)
         self.past.pop() match

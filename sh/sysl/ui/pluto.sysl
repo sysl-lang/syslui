@@ -402,6 +402,10 @@ impl Canvas for PlutoCanvas
 
     override edit(*self, sel: Selection) = self.board.edit(sel)
 
+    override killed(*self) -> Killed = self.board.kill
+
+    override kill(*self, k: Killed) = self.board.kill = k
+
     override keys_done(*self)
         self.board.reset()
         self.hold.settle()

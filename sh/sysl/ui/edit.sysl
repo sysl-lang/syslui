@@ -34,12 +34,116 @@ private unchanged(s: string, sel: Selection) -> Edited = Edited(s, sel)
 // and an area is four arms out of a dozen: `Enter` inserts a newline or does nothing, `Home` and
 // `End` mean the line or the whole run, and `Up`/`Down` move a line or nowhere. Splitting them would
 // duplicate the other eight, which is where the interesting mistakes live.
-apply(s: string, sel: Selection, p: Press, multiline: bool = false) -> Edited
+//
+// **On a Mac the system's own Ctrl keys are here too**; see `with_kills`. The text they kill is lost
+// to a caller of this function, so Ctrl+Y does nothing in it: `apply_all` and a painted field keep it.
+apply(s: string, sel: Selection, p: Press, multiline: bool = false) -> Edited =
+    with_kills(s, sel, p, multiline, Killed()).0
+
+// What Ctrl+K last took out, for Ctrl+Y to put back.
+//
+// **`going` is whether the last key was a Ctrl+K**, because one right after another adds to what is
+// held rather than replacing it: three of them and a Ctrl+Y move three pieces of text, not the last.
+struct Killed derives Eq
+    text: string = ""
+    going: bool = false
+
+    // `s` taken out by a Ctrl+K. **Nothing taken out changes nothing**, at the end of a text.
+    after(self, s: string) -> Killed =
+        if s.len == 0 then self else Killed(if self.going then self.text + s else s, true)
+
+    // Some other key, or a press: the next Ctrl+K starts over.
+    ended(self) -> Killed = Killed(self.text, false)
+end Killed
+
+// The letter of a Mac's Ctrl chord, in lower case, or `""` for any other press.
+//
+// **Every text view on a Mac answers these, whatever the program**: A and E to a line's ends, F B N P
+// for the arrows, D and H for the two deletes, K to kill to the line's end, Y to yank it back, T to
+// transpose. Elsewhere Ctrl is the shortcut key and they are the application's. **They are read where a
+// key becomes an edit and not where one is delivered**, so a view with its own use for Ctrl, a terminal
+// first, sees the chord as it was pressed.
+//
+// `mac` is the platform the program was built for, and is a parameter so that either can be tested on
+// both.
+private[ui] system_letter(p: Press, mac: bool = COMMAND_IS_CMD) -> string
+    if !mac || !p.ctrl || p.alt || p.cmd then return ""
+
+    p.key match
+        Key.Typed(t) -> t.to_lower()
+        _ -> ""
+end system_letter
+
+// The named key a Mac's Ctrl letter stands for, with Shift kept so that it extends the same way, or
+// `None` for a letter that is not one of them.
+private[ui] system_key(letter: string, shift: bool) -> Option[Press]
+    letter match
+        "a" -> Some(press(Key.Home, shift = shift))
+        "e" -> Some(press(Key.End, shift = shift))
+        "b" -> Some(press(Key.Left, shift = shift))
+        "f" -> Some(press(Key.Right, shift = shift))
+        "p" -> Some(press(Key.Up, shift = shift))
+        "n" -> Some(press(Key.Down, shift = shift))
+        "h" -> Some(press(Key.Backspace))
+        "d" -> Some(press(Key.Delete))
+        _ -> None
+end system_key
+
+// `apply`, with what Ctrl+K has taken out handed in and handed back.
+private[ui] with_kills(s: string, sel: Selection, p: Press, multiline: bool, held: Killed,
+                       mac: bool = COMMAND_IS_CMD) -> (Edited, Killed)
+    system_letter(p, mac) match
+        // **To the end of the line, and at the end the line break itself**, so holding it empties the
+        // text a line at a time. With something selected it is the selection that goes.
+        "k" ->
+            val stop = if multiline then line_end(s, sel.head) else s.len
+            val to = if stop == sel.head && stop < s.len then stop + 1 else stop
+            val cut = if sel.empty() then Selection(sel.head, to) else sel
+
+            (replace(s, cut, ""), held.after(selected_text(s, cut)))
+
+        // **A field holds one line**, so a line break killed in an area goes into one as a space.
+        "y" ->
+            if held.text.len == 0 then (unchanged(s, sel), held.ended())
+            else
+                val back = if multiline then held.text else held.text.replace_all("\n", " ")
+
+                (replace(s, sel, back), held.ended())
+
+        "t" ->
+            val out =
+                if !sel.empty() then unchanged(s, sel)
+                else
+                    pair_at(s, sel.head) match
+                        Some((a, b, c)) -> replace(s, Selection(a, c), s[b..<c] + s[a..<b])
+                        None -> unchanged(s, sel)
+
+            (out, held.ended())
+
+        letter -> (named(s, sel, system_key(letter, p.shift).unwrap_or(p), multiline), held.ended())
+end with_kills
+
+// The two characters Ctrl+T swaps, as where the first starts, where the second does and where it ends:
+// the ones either side of the caret, or the two before it at the end of a line. `None` where the line
+// has no such pair, at its start above all.
+private[ui] pair_at(s: string, at: usize) -> Option[(usize, usize, usize)]
+    val bs = boundaries(s)
+    val v = bs.view()
+    val i = slot(v, at)
+    val b = s.bytes
+    val next = if v[i] >= s.len || b[v[i]] == u8('\n') then i else i + 1
+
+    if next < 2 || b[v[next - 2]] == u8('\n') || b[v[next - 1]] == u8('\n') then None
+    else Some((v[next - 2], v[next - 1], v[next]))
+end pair_at
+
+// What one key does, by its name: the rules themselves.
+private named(s: string, sel: Selection, p: Press, multiline: bool) -> Edited
     val bs = boundaries(s)
     val v = bs.view()
 
     p.key match
-        // **A chord is not text**: Ctrl+A is `Typed("a")` too, and what it means is the application's.
+        // **A chord is not text**: Ctrl+S is `Typed("s")` too, and what it means is the application's.
         Key.Typed(t) -> if p.is_text then replace(s, sel, t) else unchanged(s, sel)
 
         Key.Enter -> if multiline then replace(s, sel, "\n") else unchanged(s, sel)
@@ -85,18 +189,27 @@ apply(s: string, sel: Selection, p: Press, multiline: bool = false) -> Edited
         // field comes next and whether this dialog is being abandoned, and neither is a question
         // about text. A field that swallowed them would be a field nothing could ever tab out of.
         _ -> unchanged(s, sel)
-end apply
+end named
 
 // Every key of a frame, in order, which is how a paste that arrives as several events and a person
 // typing quickly both come out as one edit.
-apply_all(s: string, sel: Selection, ps: []const Press, multiline: bool = false) -> Edited
+apply_all(s: string, sel: Selection, ps: []const Press, multiline: bool = false) -> Edited =
+    all_with_kills(s, sel, ps, multiline, Killed()).0
+
+// `apply_all`, with what Ctrl+K has taken out handed in and handed back.
+private[ui] all_with_kills(s: string, sel: Selection, ps: []const Press, multiline: bool, held: Killed,
+                           mac: bool = COMMAND_IS_CMD) -> (Edited, Killed)
     var out = Edited(s, sel)
+    var kept = held
 
     for p in ps
-        out = apply(out.text, out.sel, p, multiline)
+        val (e, k) = with_kills(out.text, out.sel, p, multiline, kept, mac)
 
-    out
-end apply_all
+        out = e
+        kept = k
+
+    (out, kept)
+end all_with_kills
 
 // ## What the rules are written in terms of
 
