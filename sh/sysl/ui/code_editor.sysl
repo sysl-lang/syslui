@@ -2,6 +2,7 @@ module sh.sysl.ui
 
 import sysl.buf.{Buf, buf}
 import sysl.math.Float
+import sysl.unicode.graphemes_of
 
 // A code editor: a `Document` drawn in a grid of cells, with line numbers, and highlighted.
 //
@@ -18,6 +19,10 @@ import sysl.math.Float
 // **A cell is not a whole number of points**, because an advance is not: Menlo's at thirteen is 7.83.
 // So a column is placed by multiplying, never by adding rounded cells up, and it is rounded only where
 // it is painted: a letter not at all, and the side of a rectangle to the nearest pixel.
+//
+// **A character from another face takes the room it has there**: a Han character or an emoji that the
+// canvas finds in a fallback is wider than a cell, so what follows it on the row starts after it, and the
+// caret, the selection and a click go by where it is drawn.
 //
 // **A span's bold or italic is on the same grid where its face is**, which is where it advances as the
 // text around it does -- every style of a monospaced family, and every style the canvas makes itself.
@@ -66,7 +71,9 @@ private const SAME: real = 0.05
 private const CELLS: string =
     "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM"
 
-// The cell, and how wide `ADVANCES` is in each style that is off the grid, by the style's index.
+// What a row's edges go by: the cell, and how wide `ADVANCES` is in each style that is off the grid, by the
+// style's index. The first is the regular one's place, which is never off it, and holds how wide the row's
+// `foreign` is.
 private struct Faces derives Eq
     cell: real
     own: [4]real
@@ -78,8 +85,13 @@ private struct Shade
     after: int
     spans: Buf[Span]
 
-    // Where each display column starts, from the text's left edge, on a row with a run that is off the
-    // grid; empty on every other. `measured` says what it was worked out from, and is `None` on the grid.
+    // What the row has first that is not ASCII, or nothing. Such a character may come from another face,
+    // and take the room it takes there.
+    foreign: string = ""
+
+    // Where each display column starts, from the text's left edge, on a row with a run or a character that
+    // is off the grid; empty on every other. `measured` says what it was worked out from, and is `None`
+    // where there was nothing to work out.
     edges: Buf[real] = buf()
     measured: Option[Faces] = None
 end Shade
@@ -341,9 +353,10 @@ struct Editor
         while k <= stop
             if !self.shades[usize(k)].fresh
                 val from = if k == 0 then self.hl.initial() else self.shades[usize(k - 1)].after
-                val h = self.hl.highlight(self.doc.line(k), from)
+                val s = self.doc.line(k)
+                val h = self.hl.highlight(s, from)
 
-                self.shades[usize(k)] = Shade(true, from, h.state, h.spans)
+                self.shades[usize(k)] = Shade(true, from, h.state, h.spans, foreign_in(s))
 
                 // **The row below was highlighted from what this one used to leave.** If that has
                 // changed, so may it; if not, it -- and everything under it -- still stands.
@@ -522,7 +535,9 @@ struct Editor
         val at = usize(row)
         val sh = self.shades[at]
         var own = [0.0, 0.0, 0.0, 0.0]
-        var off = false
+        var off = sh.foreign.len > 0
+
+        if off then own[0] = c.text_advance(sh.foreign)
 
         for sp in sh.spans.view()
             if sp.style != font_style()
@@ -537,11 +552,12 @@ struct Editor
 
         val edges = if off then self.edges_of(c, self.doc.line(row), sh.spans) else buf[real]()
 
-        self.shades[at] = Shade(sh.fresh, sh.before, sh.after, sh.spans, edges, measured)
+        self.shades[at] = Shade(sh.fresh, sh.before, sh.after, sh.spans, sh.foreign, edges, measured)
     end settle
 
     // Where each display column of `s` starts, and where the last one ends: a cell each, but for a run
-    // off the grid, which is measured as it is drawn.
+    // off the grid, which is measured as it is drawn, and a character that is not ASCII. Empty where that
+    // comes to a cell each after all.
     private edges_of(self, c: *Canvas, s: string, spans: Buf[Span]) -> Buf[real]
         var out: Buf[real] = buf()
         var x = 0.0
@@ -550,23 +566,88 @@ struct Editor
 
         for r in runs_of(s, spans).view()
             val t = spaced(s, r.from, r.to)
-            val own = self.advances(c, r.style) != 0.0
             val b = t.bytes
 
-            if own then c.push_font_style(self.over(c, r.style))
+            if self.advances(c, r.style) != 0.0
+                c.push_font_style(self.over(c, r.style))
 
-            var k = 0
+                for i in 1..b.len
+                    if i == b.len || starts_char(b, i) then out.push(x + c.text_advance(t[..<i]))
 
-            for i in 1..b.len
-                if i == b.len || starts_char(b, i)
-                    k += 1
-                    out.push(x + (if own then c.text_advance(t[..<i]) else real(k) * self.cell))
+                c.pop_font_style()
+            elif foreign_in(t).len == 0
+                for k in 1..b.len do out.push(x + real(k) * self.cell)
+            else
+                c.push_font_style(self.over(c, r.style))
+                self.foreign_edges(c, t, x, out)
+                c.pop_font_style()
 
-            if own then c.pop_font_style()
             x = out[out.len() - 1]
 
-        out
+        for k in 0..<out.len()
+            val off = out[k] - real(k) * self.cell
+
+            if off > SAME || off < -SAME then return out
+
+        buf()
     end edges_of
+
+    // The edges of a run on the grid that is not all ASCII, from `x`, put on the end of `out`. **What a
+    // reader counts as one character is one here**: a letter and its marks, or an emoji of several, take
+    // the room they are drawn in together, and every column inside them is at their end.
+    //
+    // **A stretch of such characters is measured whole as well as one by one**, and the whole is believed,
+    // since a canvas may draw a word from one face where it would draw its characters from several.
+    private foreign_edges(self, c: *Canvas, t: string, x: real, out: Buf[real])
+        val one = c.text_advance("M")
+        var ends: Buf[usize] = buf()
+        var at = 0usize
+
+        for g in graphemes_of(t.bytes)
+            at += g.len
+            ends.push(at)
+
+        var left = x
+        var from = 0usize
+        var i = 0usize
+
+        while i < ends.len()
+            if ends[i] - from == 1
+                left += self.cell
+                out.push(left)
+                from = ends[i]
+                i += 1
+                continue
+
+            // The stretch, to the next character of one byte.
+            var wide: Buf[real] = buf()
+            var sum = 0.0
+            var fits = true
+            val start = from
+            var j = i
+
+            while j < ends.len() && ends[j] - from > 1
+                val w = c.text_advance(t[from..<ends[j]])
+
+                wide.push(w)
+                sum += w
+                if w != one then fits = false
+                from = ends[j]
+                j += 1
+
+            val scale = if fits || sum <= 0.0 then 1.0 else c.text_advance(t[start..<from]) / sum
+            var a = start
+
+            for k in i..<j
+                left += if fits then self.cell else wide[k - i] * scale
+
+                for _ in t[a..<ends[k]].chars do out.push(left)
+
+                a = ends[k]
+
+            i = j
+        end while
+    end foreign_edges
 
     // Row `row`'s edges, or none where it is on the grid. **Edges of a text the row no longer holds are
     // none either**, which is a row edited since the last frame.
@@ -753,10 +834,34 @@ private column_nearest(edges: Buf[real], x: real, cell: real) -> int
     if n == 0 then return int(x / cell + 0.5)
 
     for k in 0..<n - 1
-        if 2.0 * x < edges[usize(k)] + edges[usize(k + 1)] then return k
+        if 2.0 * x < edges[usize(k)] + edges[usize(k + 1)]
+            // Of several columns in one place the last, which is after a letter's marks and not before.
+            var last = k
+
+            while last + 1 < n && edges[usize(last + 1)] == edges[usize(k)]
+                last += 1
+
+            return last
 
     n - 1
 end column_nearest
+
+// `s` from its first character that is not ASCII, as much as tells one face from another; nothing where
+// it is all ASCII.
+private foreign_in(s: string) -> string
+    val b = s.bytes
+
+    for i in 0..<b.len
+        if b[i] >= 0x80
+            var to = if b.len - i > 64 then i + 64 else b.len
+
+            while to < b.len && !starts_char(b, to)
+                to -= 1
+
+            return s[i..<to]
+
+    ""
+end foreign_in
 
 // How many digits `n` is written with, and never fewer than three, so a short file's numbers do not
 // shift the text when it grows past nine lines.

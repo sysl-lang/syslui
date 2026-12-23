@@ -2,6 +2,7 @@ module sh.sysl.ui
 @tests
 
 import sysl.buf.{Buf, buf}
+import sysl.math.Float
 import sh.sysl.plutovg
 
 // Characters the text's own face lacks.
@@ -519,3 +520,140 @@ private a_face_past_the_end_of_a_file_is_none()
     assert(tables(b.view(), 1).is_none())
     assert(tables([], 0).is_none())
 end a_face_past_the_end_of_a_file_is_none
+
+// ## In a code editor
+
+// A monospaced face of 603, 12.06 points at twenty: a gutter of 60.3, so the text starts at 61.
+private mono() -> Buf[u8] = made([Block(0x20, 603, 0), Block(0x4D, 603, 500), Block(0x61, 603, 500),
+                                  Block(0x65, 603, 500)])
+
+private const STEP: real = 12.06
+
+private edited(p: *Sheet, e: &Editor)
+    p.s.clear(0.0, 0.0, 0.0)
+    e.paint(&p.c, Rect(0, 0, 200, 40))
+end edited
+
+// The columns of pixels the caret is in: what changes when the keyboard goes elsewhere.
+private caret_x(p: *Sheet, e: &Editor) -> (int, int)
+    p.c.take_focus(1)
+    edited(p, e)
+
+    val on = p.s.data()
+    var before: Buf[u8] = buf()
+
+    for x in 0..<usize(p.s.stride()) do before.push(on[x])
+
+    p.c.take_focus(2)
+    edited(p, e)
+
+    val off = p.s.data()
+    var (left, right) = (-1, -1)
+
+    for x in 0..<p.s.width()
+        for b in 0..<4
+            if off[usize(4 * x + b)] != before[usize(4 * x + b)]
+                if left < 0 then left = x
+                right = x
+
+    (left, right)
+end caret_x
+
+// `ats` is where each byte column that a caret can be at is, from the text's edge.
+private agrees(p: *Sheet, s: string, ats: []const (int, real))
+    val d = document(s)
+    val e = code_editor(d, 1)
+
+    edited(p, e)
+
+    for (col, x) in ats
+        val px = 61 + int((x + 0.5).floor())
+
+        assert_eq(e.pos_at(px, 5).col, col, s"a click on the boundary at ${col} of ${s}")
+        d.go(0, col)
+        assert_eq(caret_x(p, e), (px, px + 1), s"the caret at ${col} of ${s}")
+end agrees
+
+// **What follows a character of another face starts after it**, and so do the caret and a click.
+@test
+private an_editor_goes_by_where_a_foreign_character_is_drawn()
+    val font = mono()
+    var p = sheet(font, [keep(made([Block(0x4E00, 1000, 900)])), keep(apple())])
+
+    agrees(&p, "aa一a😀a", [(0, 0.0), (1, STEP), (2, 2.0 * STEP), (5, 2.0 * STEP + 20.0), (6, 3.0 * STEP + 20.0),
+                            (10, 3.0 * STEP + 40.0), (11, 4.0 * STEP + 40.0)])
+
+    val d = document("aa一a😀a")
+    val e = code_editor(d, 1)
+
+    edited(&p, e)
+    // Either side of the middle of the Han character, 34.12 along.
+    assert_eq(e.pos_at(61 + 34, 5).col, 2)
+    assert_eq(e.pos_at(61 + 35, 5).col, 5)
+
+    d.select_range(Pos(0, 2), Pos(0, 5))
+    edited(&p, e)
+
+    val sel = dark().selection
+    val want = (int(sel >> 16), int(sel >> 8 & 0xFF), int(sel & 0xFF))
+
+    // A row under the letters: 24.12 to 44.12 along.
+    assert(at_pixel(p.s, 61 + 23, 17) != want)
+    assert_eq(at_pixel(p.s, 61 + 24, 17), want)
+    assert_eq(at_pixel(p.s, 61 + 43, 17), want)
+    assert(at_pixel(p.s, 61 + 44, 17) != want)
+end an_editor_goes_by_where_a_foreign_character_is_drawn
+
+// A flag is two characters and one picture: a click by its end is after both, and a letter and its mark
+// are one cell.
+@test
+private a_click_by_a_sequence_is_never_inside_it()
+    val font = mono()
+    var p = sheet(font, [keep(apple())])
+
+    agrees(&p, "a🇺🇸a", [(0, 0.0), (1, STEP), (9, STEP + 20.0), (10, 2.0 * STEP + 20.0)])
+
+    val e = code_editor(document("a🇺🇸a"), 1)
+
+    edited(&p, e)
+    assert_eq(e.pos_at(61 + 12 + 19, 5).col, 9, "a point short of its end")
+    assert_eq(e.pos_at(61 + 12 + 5, 5).col, 1)
+end a_click_by_a_sequence_is_never_inside_it
+
+// A word that one face has whole is drawn from it, narrower than its characters are one at a time.
+@test
+private an_editor_measures_a_word_as_it_is_drawn()
+    val font = mono()
+    var p = sheet(font, [keep(made([Block(0x4E00, 1000, 900)])),
+                         keep(made([Block(0x4E00, 700, 900), Block(0x4E01, 800, 900)]))])
+
+    assert_eq(wide(&p, "一丁"), 30)
+    agrees(&p, "a一丁a", [(1, STEP), (7, STEP + 30.0), (8, 2.0 * STEP + 30.0)])
+end an_editor_measures_a_word_as_it_is_drawn
+
+// The same editor and the same cell, but a canvas that finds the character and one that does not.
+@test
+private an_editor_measures_again_when_the_faces_change()
+    val font = mono()
+    val e = code_editor(document("一a"), 1)
+    var with = sheet(font, [keep(made([Block(0x4E00, 1000, 900)]))])
+    var without = sheet(font, [])
+
+    edited(&with, e)
+    assert_eq(e.pos_at(61 + 20, 5).col, 3)
+    assert_eq(e.pos_at(61 + 32, 5).col, 4)
+
+    // The missing-character box is six points wide.
+    edited(&without, e)
+    assert_eq(e.pos_at(61 + 6, 5).col, 3)
+    assert_eq(e.pos_at(61 + 18, 5).col, 4)
+end an_editor_measures_again_when_the_faces_change
+
+// A character the face has itself is a cell like any other, in a style too.
+@test
+private an_accented_letter_of_the_face_stays_on_the_grid()
+    val font = made([Block(0x4D, 603, 500), Block(0x61, 603, 500), Block(0xE9, 603, 700)])
+    var p = sheet(font, [keep(apple())])
+
+    agrees(&p, "aéaé", [(0, 0.0), (1, STEP), (3, 2.0 * STEP), (4, 3.0 * STEP), (6, 4.0 * STEP)])
+end an_accented_letter_of_the_face_stays_on_the_grid

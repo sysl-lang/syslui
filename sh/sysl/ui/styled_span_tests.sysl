@@ -142,11 +142,11 @@ private a_wider_bold_of_whole_characters()
     val e = styled(d, 0, 4, BOLD)
 
     d.go(0, 2)
-    caret_at(frame_of(e, 3), 40 + 2 * 11)
+    caret_at(frame_of(e, 3), 40 + 11)
     d.go(0, 3)
-    caret_at(frame_of(e, 3), 40 + 6 * 11)
-    assert_eq(e.pos_at(40 + 6 * 11, 5).col, 3)
-    assert_eq(e.pos_at(40 + 2 * 11 + 5, 5).col, 2)
+    caret_at(frame_of(e, 3), 40 + 5 * 11)
+    assert_eq(e.pos_at(40 + 5 * 11, 5).col, 3)
+    assert_eq(e.pos_at(40 + 11 + 5, 5).col, 2)
 end a_wider_bold_of_whole_characters
 
 // Thirty letters of eleven are not thirty cells, so an editor of thirty-two scrolls to show their end.

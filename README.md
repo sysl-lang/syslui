@@ -628,7 +628,9 @@ inserts and scrolls to the caret.)
 - **The grid is the face's true advance** (since 0.2.13), which is seldom a whole number of points:
   Menlo's at 13 is 7.83. A column is placed at its number times that, so the caret, the selection and a
   click are on their letter at column 200 as at column 2, and no run is cut to its cells. Give the
-  editor a monospaced face; in any other the letters drift from the caret.
+  editor a monospaced face; in any other the letters drift from the caret. A character that comes from
+  a fallback face, a Han one or an emoji, takes the room it has there, and what follows it on the row
+  starts after it.
 
 A view with a grid of its own has the same three members of `Canvas` to do it with, **all with default
 bodies, so no backend has to implement them**: `text_advance(s)` is how far a run advances, unrounded,

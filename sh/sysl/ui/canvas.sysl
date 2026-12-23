@@ -771,6 +771,13 @@ struct Recorder
     // A metric of the base font at the size in force, rounded to the nearest pixel.
     private scaled(*self, n: int) -> int = int(real(n) * self.font_size() / self.size + 0.5)
 
+    // What one byte, or one character, advances in the size and style in force.
+    private each(*self) -> real
+        val whole = self.scaled(self.char_w + (if self.font_style().bold then self.bold_w else 0))
+
+        real(whole) + self.part_w * self.font_size() / self.size
+    end each
+
     // The size and the style text is in, as a recorded run ends.
     private dressed(*self) -> string
         val pt = self.font_size()
@@ -1050,13 +1057,18 @@ impl Canvas for Recorder
     override phase(*self, r: Rect, slot: int, target: real, rate: real) -> real =
         self.anim.at(self.placed(r), slot, target, rate)
 
-    // **The whole points in the advance**, which is what the real canvas answers too.
-    text_size(*self, s: string) -> Size = Size(int(self.text_advance(s)), self.scaled(self.line_h))
+    // **The whole points in the advance**, which is what the real canvas answers too, of so many bytes.
+    text_size(*self, s: string) -> Size =
+        Size(int(real(s.len) * self.each()), self.scaled(self.line_h))
 
+    // **By the character, where `text_size` goes by the byte**: what asks this has a grid, and a character
+    // is one place on it, as in a monospaced face that has them all.
     override text_advance(*self, s: string) -> real
-        val whole = self.scaled(self.char_w + (if self.font_style().bold then self.bold_w else 0))
+        var n = 0
 
-        real(s.len) * (real(whole) + self.part_w * self.font_size() / self.size)
+        for _ in s.chars do n += 1
+
+        real(n) * self.each()
     end text_advance
 
     // Recorded as `text` is, in the room it advances. **An `x` between two points is written where it
