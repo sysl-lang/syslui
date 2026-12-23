@@ -39,7 +39,8 @@ apply(s: string, sel: Selection, p: Press, multiline: bool = false) -> Edited
     val v = bs.view()
 
     p.key match
-        Key.Typed(t) -> replace(s, sel, t)
+        // **A chord is not text**: Ctrl+A is `Typed("a")` too, and what it means is the application's.
+        Key.Typed(t) -> if p.is_text then replace(s, sel, t) else unchanged(s, sel)
 
         Key.Enter -> if multiline then replace(s, sel, "\n") else unchanged(s, sel)
 

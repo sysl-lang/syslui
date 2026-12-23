@@ -305,7 +305,7 @@ trait Canvas
     // one of it, and `key.sysl` argues at length why the key for it is an id the caller picks rather
     // than the rectangle everything else here is keyed by.
     //
-    // **All five default to a canvas with no keyboard**, which draws an editable field as an
+    // **All of them default to a canvas with no keyboard**, which draws an editable field as an
     // ordinary run of text that cannot be typed into -- a plainer picture rather than a wrong one,
     // which is the rule every other defaulted member on this trait follows.
 
@@ -323,6 +323,25 @@ trait Canvas
 
     // What arrived since the last frame, for whichever view has the focus.
     keys(*self) -> []const Press = no_keys()
+
+    // The view `id`, which has the keyboard, wants Alt -- Option on a Mac -- to be a Meta key: Alt with
+    // a character key arrives in `keys` as `Typed` of the key itself with `alt` set, and composes
+    // nothing. Without it Option+e starts an accent on a Mac, and Alt+letter says nothing elsewhere.
+    //
+    // **A view asks each frame it paints focused, and stops having it when it stops asking**, so it can
+    // follow a setting, and the next field focused composes its accents without knowing any of this.
+    // Asked by a view that does not have the keyboard, it does nothing. The default is a canvas whose
+    // keyboard cannot tell the two apart.
+    meta_keys(*self, id: int) = ()
+
+    // Does the window have the keyboard, as against another window or program having it?
+    //
+    // **It is not `focus`, and the two move separately**: which view would be typed into is kept while
+    // the person is in another program, so it is there when they come back. A view that shows whether it
+    // is being typed at -- a cursor that goes hollow -- asks for both. Every frame says it again, so a
+    // view that has to act when it changes remembers what it saw last. The default is a canvas with no
+    // window behind it, which nothing takes the keyboard from.
+    window_focused(*self) -> bool = true
 
     // Did the press this frame follows land in `r`, and where exactly?
     //
@@ -606,7 +625,8 @@ struct Recorder
     // what a hover looks like a tenth of a second in should not depend on how busy the machine was.
     anim: Phases
 
-    // Who has the keyboard, what it has been sent, and where its caret is.
+    // Who has the keyboard, what it has been sent, and where its caret is. A test sets `board.active`
+    // directly to take the window's keyboard away.
     board: Keyboard
 
     // The buttons beyond the primary, and the modifiers. A test sets `chord.keys` directly.
@@ -891,6 +911,10 @@ impl Canvas for Recorder
     override watch_focus(*self, id: int, f: &Fn() -> unit) = self.board.watch(id, f)
 
     override keys(*self) -> []const Press = self.board.keys()
+
+    override meta_keys(*self, id: int) = self.board.want_meta(id)
+
+    override window_focused(*self) -> bool = self.board.active
 
     override tapped(*self, r: Rect) -> bool =
         self.board.landed(self.placed(r)) && !self.covers.struck(self.board.tap_x, self.board.tap_y)

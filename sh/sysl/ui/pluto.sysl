@@ -361,6 +361,10 @@ impl Canvas for PlutoCanvas
 
     override keys(*self) -> []const Press = self.board.keys()
 
+    override meta_keys(*self, id: int) = self.board.want_meta(id)
+
+    override window_focused(*self) -> bool = self.board.active
+
     override tapped(*self, r: Rect) -> bool =
         self.board.landed(self.placed(r)) && !self.covers.struck(self.board.tap_x, self.board.tap_y)
 

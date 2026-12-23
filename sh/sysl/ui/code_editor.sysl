@@ -179,7 +179,7 @@ struct Editor
             if o != Outcome.Ignored then return o
 
         p.key match
-            Key.Typed(t) -> if p.cmd || p.command then Outcome.Ignored else self.moved(() -> d.insert(t))
+            Key.Typed(t) -> if p.is_text then self.moved(() -> d.insert(t)) else Outcome.Ignored
             Key.Left -> self.moved(() -> d.horizontal(-1, p.shift, p.by_word))
             Key.Right -> self.moved(() -> d.horizontal(1, p.shift, p.by_word))
             Key.Up -> self.moved(() -> d.vertical(-1, p.shift))

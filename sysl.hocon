@@ -1,7 +1,7 @@
 // syslUI — a declarative retained user interface for a machine with a heap.
 //
 //     dependencies {
-//       syslui { git = "github.com/sysl-lang/syslui", version = "0.2.11" }
+//       syslui { git = "github.com/sysl-lang/syslui", version = "0.2.12" }
 //     }
 //
 // **The presentation is not in here.** What the toolkit produces is a block of premultiplied ARGB32
@@ -20,7 +20,7 @@
 
 package {
   name    = "syslui"
-  version = "0.2.11"
+  version = "0.2.12"
 
   // **The floor is 0.21.0, the compiler `plutovg` 0.2.9 and the const-pointer `as_ptr` need**; the dock and
   // code-editor views were written against 0.20.1 and have not been built on anything older. Before the dock, the package's own source asked for less: an

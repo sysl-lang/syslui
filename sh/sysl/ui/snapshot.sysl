@@ -666,6 +666,8 @@ impl Canvas for Survey
 
     override focus(*self) -> int = self.inner.focus()
 
+    override window_focused(*self) -> bool = self.inner.window_focused()
+
     override editing(*self) -> Selection = self.inner.editing()
 
     override text_at(*self, s: string, x: int) -> usize =self.inner.text_at(s, x)

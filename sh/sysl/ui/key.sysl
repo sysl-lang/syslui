@@ -103,6 +103,16 @@ struct Press derives Eq
     // Linux are one line of the program rather than two. It is decided by the target the program was
     // built for, which is the platform the person is sitting at.
     command -> bool = if COMMAND_IS_CMD then self.cmd else self.ctrl
+
+    // Is this text to insert, rather than a key that was named because Ctrl, Alt or Command was held?
+    //
+    // **`Typed` is both**: a person writing `c` and a person pressing Ctrl+C each arrive as
+    // `Typed("c")`, and only the modifiers tell them apart. Text the window system composed, an accent
+    // or AltGr's `@` among it, arrives with none of the three, so a view that inserts text asks this
+    // first and leaves every chord it does not know alone.
+    is_text -> bool = self.key match
+        Key.Typed(_) -> !self.ctrl && !self.alt && !self.cmd
+        _ -> false
 end Press
 
 // Whether the shortcut key is Command, for `Press.command` and `Modifiers.command`.
@@ -163,6 +173,24 @@ struct Keyboard
     watched: int
     leave: &Fn() -> unit
 
+    // Whether the window itself has the keyboard, which the frame loop sets before each frame. **It
+    // starts true**, so a loop that never says is a window that is always the one being typed at.
+    active: bool
+
+    // The focused view that asked for Alt as Meta in the frame being painted, and the one that did in
+    // the last frame finished. **Two rather than one for `Shaping`'s reason**: the frame loop reads it
+    // after the frame has ended, and a view that stops asking has to stop having it.
+    asked_meta: int
+    meta: int
+
+    // The view `id` wants Alt as Meta while it has the keyboard. Asked by any other, it is not heard.
+    want_meta(*self, id: int)
+        if id == self.focus then self.asked_meta = id
+
+    // Is Alt a Meta key for whoever has the keyboard now? **Asked of the focus as it is**, so a press
+    // that has just taken the keyboard from the view that asked ends it at once.
+    metas(*self) -> bool = self.meta != NOBODY && self.meta == self.focus
+
     // The window reported a key.
     press(*self, p: Press) = self.presses.push(p)
 
@@ -174,6 +202,8 @@ struct Keyboard
     reset(*self)
         self.presses = buf()
         self.fresh = false
+        self.meta = self.asked_meta
+        self.asked_meta = NOBODY
         self.told()
 
     // Told once a frame, through the canvas's `point`. **The transition into down is the blur**, not
@@ -229,4 +259,5 @@ struct Keyboard
             f()
 end Keyboard
 
-keyboard() -> Keyboard = Keyboard(buf(), NOBODY, nothing_selected(), false, -1, -1, false, 0, NOBODY, () -> ())
+keyboard() -> Keyboard =
+    Keyboard(buf(), NOBODY, nothing_selected(), false, -1, -1, false, 0, NOBODY, () -> (), true, NOBODY, NOBODY)

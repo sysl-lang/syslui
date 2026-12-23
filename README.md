@@ -682,7 +682,7 @@ The work splits three ways, and only the last of the three is in `field.sysl`:
   canvas, a font or a frame. Twenty of the package's tests are exactly that.
 - **Who the keys belong to is the canvas's**, in `key.sysl`, beside `Hits` and `Grab` for their
   reason: there is one right answer to "who has the keyboard" and a second implementation of it is a
-  second place for it to be subtly different. Five defaulted `Canvas` members reach it, so a backend
+  second place for it to be subtly different. A few defaulted `Canvas` members reach it, so a backend
   with no keyboard draws a field as an ordinary run of text that cannot be typed into.
 - **The text is the application's.** A `&Signal[string]`, like every other piece of state that
   outlives a rebuild.
@@ -736,6 +736,38 @@ Two properties answer what a platform *means* by them:
 program that read `p.ctrl` to mean "by word" should read `p.by_word`; one that meant a shortcut should
 read `p.command`. A `Press(k, shift, ctrl)` written out positionally needs the two new fields, or
 `press(k, shift = …, ctrl = …)`.
+
+### Chords, Meta and the window's focus (since 0.2.12)
+
+**`Key.Typed` is text and chords both**: a person writing `c` and one pressing Ctrl+C each arrive as
+`Typed("c")`, told apart by the modifiers. **`p.is_text`** is true of the first alone, so a view that
+inserts text asks it and leaves every chord it does not know:
+
+```
+for p in c.keys()
+    p.key match
+        Key.Typed(t) -> if p.is_text then insert(t) else chord(p)
+        _ -> named(p)
+```
+
+**Behaviour change:** a text field, an area and `apply` used to insert the letter of any chord that
+reached them, a `c` for a Ctrl+C no `on_event` had taken; now they leave the text as it was. The code
+editor did that for its shortcut key and does it now for all three modifiers.
+
+Two `Canvas` members are for a view that is typed at but is not a text field, a terminal first:
+
+- **`c.meta_keys(id)`** asks that Alt, Option on a Mac, be a Meta key while the view `id` has the
+  keyboard: Alt+b arrives as `Typed("b")` with `alt` set and composes nothing. It is asked each frame
+  the view paints focused and ends when it stops asking, so it can follow a setting; without it Option
+  composes accents, as every field needs.
+- **`c.window_focused()`** is whether the window itself has the keyboard. It moves separately from
+  `focus`, which is kept while the person is in another program, so a hollow cursor is
+  `!(c.window_focused() && c.focus() == id)`. A view that must act on the change remembers what it saw
+  last frame.
+
+**What a frame loop owes them**: `board.active` set before each frame, and Alt chords delivered while
+`board.metas()` is true. Both have defaults, so a canvas written before them compiles unchanged, as a
+window that always has the keyboard and never makes a Meta key.
 
 ## Pictures
 

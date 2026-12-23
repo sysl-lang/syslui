@@ -1,0 +1,211 @@
+module sh.sysl.ui
+@tests
+
+import sh.sysl.plutovg
+
+// Chords, Alt as Meta, and whether the window has the keyboard.
+
+private val BOX: Rect = Rect(0, 0, 300, 200)
+
+// ## A chord is not text
+
+@test
+private text_is_typed_with_no_modifier_but_shift()
+    assert(typed("é").is_text, "composed text")
+    assert(press(Key.Typed("C"), shift = true).is_text, "shift only makes a capital")
+    assert(!press(Key.Typed("c"), ctrl = true).is_text)
+    assert(!press(Key.Typed("c"), alt = true).is_text)
+    assert(!press(Key.Typed("c"), cmd = true).is_text)
+    assert(!press(Key.Typed("c"), shift = true, ctrl = true).is_text, "shift does not make a chord text")
+    assert(!press(Key.Enter).is_text && !press(Key.Left).is_text, "a named key never is")
+end text_is_typed_with_no_modifier_but_shift
+
+// **A field and an area leave a chord alone on every platform**, selection and all: the letter of one
+// nobody took is not something the person typed.
+@test
+private a_chord_changes_nothing_in_a_field()
+    val chords = [press(Key.Typed("a"), ctrl = true), press(Key.Typed("e"), ctrl = true, shift = true),
+                  press(Key.Typed("k"), alt = true), press(Key.Typed("v"), cmd = true)]
+
+    for p in chords
+        assert(apply("hello", Selection(1, 3), p) == Edited("hello", Selection(1, 3)), "a field")
+        assert(apply("a\nb", Selection(2, 2), p, true) == Edited("a\nb", Selection(2, 2)), "an area")
+
+    assert(apply("hello", Selection(1, 3), typed("i")) == Edited("hilo", Selection(2, 2)), "text still goes in")
+end a_chord_changes_nothing_in_a_field
+
+@test
+private a_chord_among_letters_is_skipped_in_a_painted_field()
+    val s = signal("")
+    var c = recorder()
+
+    c.take_focus(1)
+    c.key(typed("x"))
+    c.key(press(Key.Typed("a"), ctrl = true))
+    c.key(typed("y"))
+    render(text_field(s, 1), &c, BOX)
+    assert_eq(s.read(), "xy")
+end a_chord_among_letters_is_skipped_in_a_painted_field
+
+// **The other platform's modifier is no shortcut**: on a Mac Ctrl+A neither selects everything, as ⌘A
+// does, nor types an `a`, and elsewhere the Windows key is the same.
+@test
+private the_editor_ignores_the_key_that_is_not_the_shortcut()
+    val d = document("hello")
+    val e = code_editor(d, 1)
+
+    for t in ["a", "c", "x", "v", "z", "e", "k"]
+        val p = press(Key.Typed(t), ctrl = COMMAND_IS_CMD, cmd = !COMMAND_IS_CMD)
+
+        assert(e.press(p) == Outcome.Ignored, t)
+        assert(e.press(press(Key.Typed(t), alt = true)) == Outcome.Ignored, "alt+" + t)
+
+    assert_eq(d.text(), "hello")
+    assert_eq(d.selected(), "", "and nothing was selected")
+    assert(e.press(press(Key.Typed("a"), ctrl = !COMMAND_IS_CMD, cmd = COMMAND_IS_CMD)) == Outcome.Handled)
+    assert_eq(d.selected(), "hello", "the shortcut key still selects all")
+end the_editor_ignores_the_key_that_is_not_the_shortcut
+
+// ## Alt as Meta
+
+// A view that asks for Meta keys while `on` says so, as a terminal does: focused or not, it asks.
+private asking(id: int, on: &Signal[bool]) -> &View = PointerReader((c, r) ->
+    if c.tapped(r) then c.take_focus(id)
+    if on.read() then c.meta_keys(id))
+
+@test
+private a_focused_view_that_asks_has_meta_keys_from_the_next_frame()
+    val on = signal(true)
+    var c = recorder()
+
+    assert(!c.board.metas(), "nobody asked")
+    c.take_focus(7)
+    render(asking(7, on), &c, BOX)
+    assert(c.board.metas(), "asked and focused")
+    render(asking(7, on), &c, BOX)
+    assert(c.board.metas(), "and while it goes on asking")
+
+    on.set(false)
+    render(asking(7, on), &c, BOX)
+    assert(!c.board.metas(), "a view that stops asking stops having them")
+end a_focused_view_that_asks_has_meta_keys_from_the_next_frame
+
+@test
+private a_view_without_the_keyboard_asks_in_vain()
+    val on = signal(true)
+    var c = recorder()
+
+    render(asking(7, on), &c, BOX)
+    assert(!c.board.metas(), "nobody has the keyboard")
+
+    c.take_focus(3)
+    render(asking(7, on), &c, BOX)
+    assert(!c.board.metas(), "somebody else has it")
+
+    // Asked after the focused one, it takes nothing from it.
+    c.take_focus(7)
+    render(PointerReader((k, _) ->
+        k.meta_keys(7)
+        k.meta_keys(8)), &c, BOX)
+    assert(c.board.metas())
+end a_view_without_the_keyboard_asks_in_vain
+
+// **The next field composes its accents at once**, before a frame has been painted for it: the keys
+// after a press arrive in the same batch of events as the press.
+@test
+private losing_the_keyboard_ends_meta_keys_at_once()
+    val on = signal(true)
+    var c = recorder()
+
+    c.take_focus(7)
+    render(asking(7, on), &c, BOX)
+    c.take_focus(3)
+    assert(!c.board.metas(), "taken in code")
+
+    c.take_focus(7)
+    render(asking(7, on), &c, BOX)
+    c.point(900, 900, true)
+    assert(!c.board.metas(), "and a press anywhere")
+end losing_the_keyboard_ends_meta_keys_at_once
+
+// ## The window's own keyboard
+
+// **Another program taking the keyboard moves no focus**: the view is told the window lost it, and
+// still has it when the window comes back.
+@test
+private a_view_hears_the_window_lose_and_gain_the_keyboard()
+    val seen = signal("")
+    val v = PointerReader((c, _) -> seen.set(s"${c.window_focused()} ${c.focus()}"))
+    var c = recorder()
+
+    c.take_focus(7)
+    render(v, &c, BOX)
+    assert_eq(seen.read(), "true 7", "a loop that never says is a window that has it")
+
+    c.board.active = false
+    render(v, &c, BOX)
+    assert_eq(seen.read(), "false 7")
+    render(v, &c, BOX)
+    assert_eq(seen.read(), "false 7", "until it is said otherwise")
+
+    c.board.active = true
+    render(v, &c, BOX)
+    assert_eq(seen.read(), "true 7")
+end a_view_hears_the_window_lose_and_gain_the_keyboard
+
+// ## The other canvases
+
+// A face for the pixel canvas, which cannot be made without one.
+private some_face() -> &plutovg.Font =
+    plutovg.font("/System/Library/Fonts/Supplemental/Arial.ttf")
+        .unwrap_or_else(() -> plutovg.font("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf").expect("a face"))
+
+@test
+private the_pixel_canvas_answers_as_the_recorder_does()
+    val surf = plutovg.surface(16, 16).unwrap()
+    var c = pluto_canvas(plutovg.canvas(surf).unwrap(), some_face(), 15.0)
+    val seen = signal(true)
+    val v = PointerReader((k, _) ->
+        k.meta_keys(7)
+        seen.set(k.window_focused()))
+
+    c.take_focus(7)
+    render(v, &c, BOX)
+    assert(c.board.metas() && seen.read())
+
+    c.board.active = false
+    render(v, &c, BOX)
+    assert(!seen.read())
+end the_pixel_canvas_answers_as_the_recorder_does
+
+// **A snapshot shows the frame it is of, and asks for nothing**: what it paints a second time must not
+// become the next frame's request.
+@test
+private a_snapshot_sees_the_window_and_requests_no_meta_keys()
+    val seen = signal(true)
+    val v = PointerReader((k, _) ->
+        k.meta_keys(7)
+        seen.set(k.window_focused()))
+    var c = recorder()
+
+    c.take_focus(7)
+    c.board.active = false
+    _ = snapshot(v, &c, BOX)
+    assert(!seen.read(), "the window's state is the frame's")
+
+    render(spacer(), &c, BOX)
+    assert(!c.board.metas(), "and the request went nowhere")
+end a_snapshot_sees_the_window_and_requests_no_meta_keys
+
+// **A canvas written before either was here still compiles**, and is a window that has the keyboard.
+@test
+private a_canvas_implementing_neither_answers_the_defaults()
+    var c = blind()
+    val seen = signal(false)
+    val v: &View = PointerReader((k, _) ->
+        k.meta_keys(7)
+        seen.set(k.window_focused()))
+
+    v.paint(&c, BOX)
+    assert(seen.read())
+end a_canvas_implementing_neither_answers_the_defaults
