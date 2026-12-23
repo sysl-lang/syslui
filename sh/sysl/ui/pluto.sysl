@@ -279,30 +279,6 @@ impl Canvas for PlutoCanvas
         self.vg.restore()
     end text
 
-    // Drawn from exactly `x`: the rasterizer places an outline between two pixels as well as on one, and
-    // rounding it would space the letters either side of it unevenly.
-    override text_run(*self, x: real, y: int, t: string)
-        val at = self.now()
-
-        self.vg.save()
-        self.use(self.text_ink())
-        self.cuts.draw(self.vg, at.style, t, f32(x), f32(y + at.ascent), at.pt)
-        self.vg.restore()
-    end text_run
-
-    override fill_between(*self, x0: real, x1: real, y: int, h: int, color: u32)
-        var m: [6]f32
-
-        native.canvas_get_matrix(self.vg.handle, &m[0])
-
-        val (from, to) = (on_pixel(m[..], x0), on_pixel(m[..], x1))
-
-        self.use(color)
-        self.vg.begin()
-        self.vg.rect(f32(from), f32(y), f32(to - from), f32(h))
-        self.vg.fill()
-    end fill_between
-
     // PlutoVG cuts the clip through the matrix in force, so it lands where the drawing does; the stack
     // keeps it where it lands, beside the pointer it is compared with.
     clip(*self, r: Rect)
@@ -512,6 +488,30 @@ impl Canvas for PlutoCanvas
         Size(int(self.advance(at, s)), at.line_h)
 
     override text_advance(*self, s: string) -> real = real(self.advance(self.now(), s))
+
+    // Drawn from exactly `x`: the rasterizer places an outline between two pixels as well as on one, and
+    // rounding it would space the letters either side of it unevenly.
+    override text_run(*self, x: real, y: int, t: string)
+        val at = self.now()
+
+        self.vg.save()
+        self.use(self.text_ink())
+        self.cuts.draw(self.vg, at.style, t, f32(x), f32(y + at.ascent), at.pt)
+        self.vg.restore()
+    end text_run
+
+    override fill_between(*self, x0: real, x1: real, y: int, h: int, color: u32)
+        var m: [6]f32
+
+        native.canvas_get_matrix(self.vg.handle, &m[0])
+
+        val (from, to) = (on_pixel(m[..], x0), on_pixel(m[..], x1))
+
+        self.use(color)
+        self.vg.begin()
+        self.vg.rect(f32(from), f32(y), f32(to - from), f32(h))
+        self.vg.fill()
+    end fill_between
 
     hit(*self, r: Rect, f: &Fn() -> unit) = self.taps.add(self.placed(r), f)
 
