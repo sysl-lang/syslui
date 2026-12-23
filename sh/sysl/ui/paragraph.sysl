@@ -186,7 +186,7 @@ private soft_lines(c: *Canvas, s: string, width: int, out: *Buf[string])
 end soft_lines
 
 // The byte offset of the character after the one starting at `i`; past the end, one past it.
-private next_char(b: []const u8, i: usize) -> usize
+private[ui] next_char(b: []const u8, i: usize) -> usize
     var k = i + 1
 
     while k < b.len && (b[k] & 0xC0) == 0x80

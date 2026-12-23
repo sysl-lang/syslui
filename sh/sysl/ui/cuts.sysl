@@ -1,0 +1,204 @@
+module sh.sysl.ui
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.slices.as_ptr
+import sh.sysl.plutovg
+import sh.sysl.plutovg.c as native
+
+// Which face each font style is drawn with, and what is done where there is none.
+//
+// **A style with no face of its own is made from the nearest one there is**: the outlines are thickened
+// for a missing bold and leaned for a missing italic. PlutoVG has no call for either, but it strokes an
+// outline and draws through a matrix, which is all either takes. The other answer is to draw the run
+// regular, and then a program that marked a word has marked nothing: a terminal on a machine whose
+// monospaced family ships one file would show no bold anywhere, and nothing would say why.
+//
+// **A made style has the advances of the face it was made from, exactly**, so a monospaced run stays
+// on its grid. A face of its own has its own advances, which in a monospaced family are the same
+// ones; nothing here can make that true of a family where they are not.
+//
+// **A character the style's own face lacks comes from the regular face, made to match**, one
+// character at a time. PlutoVG looks no further than the face it is given, so a character the regular
+// face lacks too is that face's missing-character box, as it is in regular text.
+
+// How much a made bold adds to a stem, and how far a made italic leans, as fractions of the size and
+// of the height. The first is what FreeType's emboldening adds; the second is twelve degrees.
+private const WEIGHT: f32 = 0.0416667
+private const LEAN: f32 = 0.2126
+
+// How far above the baseline a made italic turns about: the middle of a capital, so that the top moves
+// right by as much as the foot moves left, and a run clipped to its own box loses as little as it can.
+private const PIVOT: f32 = 0.35
+
+// A face for one style, with whatever has to be done to it to get there.
+private[ui] struct Cut
+    face: &plutovg.Font
+
+    thicken: bool
+    lean: bool
+
+    // Whether the face is one the program gave for a style, and so may lack what the regular one has.
+    own: bool
+
+    // Which characters `face` has, asked once each.
+    has: Map[u32, bool]
+
+    // How far `t` advances at `pt`.
+    private[ui] advance(&self, vg: &plutovg.Canvas, t: string, pt: f32) -> f32
+        vg.set_font(self.face, pt)
+        vg.text_extents(t).advance
+
+    // Draw `t` from the baseline point `(x, y)`, and answer how far it advanced.
+    private[ui] draw(&self, vg: &plutovg.Canvas, t: string, x: f32, y: f32, pt: f32) -> f32
+        var m: [6]f32
+
+        vg.set_font(self.face, pt)
+
+        if self.lean
+            native.canvas_get_matrix(vg.handle, &m[0])
+
+            val leant = leaning(m[..], y - PIVOT * pt)
+
+            native.canvas_set_matrix(vg.handle, as_ptr(leant[..]))
+
+        val moved = vg.fill_text(t, x, y)
+
+        if self.thicken
+            vg.line_width(WEIGHT * pt)
+            vg.line_join(plutovg.LineJoin.Round)
+            vg.dash(m[0..<0])
+            vg.stroke_text(t, x, y)
+
+        if self.lean then native.canvas_set_matrix(vg.handle, &m[0])
+
+        moved
+    end draw
+
+    // Whether the face has `c`, whose text is `s`.
+    //
+    // **PlutoVG does not say**, so this compares the character with one no face has: `U+FFFF` is not a
+    // character, and what comes back for it is the face's missing-character box. A real character of
+    // exactly that box and that advance is taken for missing, which costs it nothing but coming from
+    // the regular face.
+    private covers(&self, vg: &plutovg.Canvas, c: u32, s: string) -> bool
+        self.has.get(c) match
+            Some(known) -> return known
+            None -> ()
+
+        // Any size would do; this one is large enough to tell two boxes apart.
+        vg.set_font(self.face, 256.0)
+
+        val a = vg.text_extents(s)
+        val b = vg.text_extents("\u{FFFF}")
+        val known = a.advance != b.advance || a.bounds.x != b.bounds.x || a.bounds.y != b.bounds.y ||
+                    a.bounds.w != b.bounds.w || a.bounds.h != b.bounds.h
+
+        self.has.put(c, known)
+        known
+    end covers
+end Cut
+
+// A stretch of a run that comes out of one face.
+private struct Piece
+    cut: &Cut
+    text: string
+end Piece
+
+// The four styles' faces, indexed by `FontStyle.index`, and the regular face made into each.
+private[ui] struct Cuts
+    styled: Buf[&Cut]
+    made: Buf[&Cut]
+
+    // How far `t` advances in `style` at `pt`.
+    private[ui] advance(self, vg: &plutovg.Canvas, style: FontStyle, t: string, pt: f32) -> f32
+        val cut = self.styled[style.index()]
+
+        if !cut.own then return cut.advance(vg, t, pt)
+
+        var w: f32 = 0.0
+
+        for p in self.pieces(vg, style, t)
+            w += p.cut.advance(vg, p.text, pt)
+
+        w
+    end advance
+
+    // Draw `t` in `style` from the baseline point `(x, y)`, in the paint already set. The stroke's
+    // width, join and dash are left changed, so a caller saves the canvas around it.
+    private[ui] draw(self, vg: &plutovg.Canvas, style: FontStyle, t: string, x: f32, y: f32, pt: f32)
+        val cut = self.styled[style.index()]
+
+        if !cut.own
+            cut.draw(vg, t, x, y, pt)
+            return
+
+        var at = x
+
+        for p in self.pieces(vg, style, t)
+            at += p.cut.draw(vg, p.text, at, y, pt)
+    end draw
+
+    // `t` cut where the face changes, for a style with a face of its own.
+    private pieces(self, vg: &plutovg.Canvas, style: FontStyle, t: string) -> Buf[Piece]
+        val cut = self.styled[style.index()]
+        var out: Buf[Piece] = buf()
+        val spare = self.made[style.index()]
+        val b = t.bytes
+        var from = 0usize
+        var at = 0usize
+        var mine = true
+
+        for c in t.chars
+            val next = next_char(b, at)
+            val here = cut.covers(vg, u32(c), t[at..<next])
+
+            if here != mine
+                if at > from then out.push(Piece(if mine then cut else spare, t[from..<at]))
+
+                from = at
+                mine = here
+
+            at = next
+
+        if t.len > from then out.push(Piece(if mine then cut else spare, t[from..<t.len]))
+
+        out
+    end pieces
+end Cuts
+
+// The faces a canvas has, put to the four styles. A bold italic with no face of its own leans the bold
+// one, or thickens the italic one, before it does both to the regular.
+private[ui] cuts(face: &plutovg.Font, bold: Option[&plutovg.Font], italic: Option[&plutovg.Font],
+                 bold_italic: Option[&plutovg.Font]) -> Cuts
+    val made = [Cut(face, false, false, false, map()), Cut(face, true, false, false, map()),
+                Cut(face, false, true, false, map()), Cut(face, true, true, false, map())]
+    val both = bold_italic match
+        Some(f) -> Cut(f, false, false, true, map())
+        None -> bold match
+            Some(f) -> Cut(f, false, true, true, map())
+            None -> italic match
+                Some(f) -> Cut(f, true, false, true, map())
+                None -> made[3]
+    var styled: Buf[&Cut] = buf()
+    var spare: Buf[&Cut] = buf()
+
+    for i in 0..<4 do spare.push(made[i])
+
+    styled.push(made[0])
+    styled.push(own_or(bold, made[1]))
+    styled.push(own_or(italic, made[2]))
+    styled.push(both)
+
+    Cuts(styled, spare)
+end cuts
+
+private own_or(face: Option[&plutovg.Font], made: &Cut) -> &Cut =
+    face match
+        Some(f) -> Cut(f, false, false, true, map())
+        None -> made
+
+// The matrix `m` with a lean put before it, about the height `y`: a point above it moves right by
+// `LEAN` of the distance, and one below it moves left.
+private[ui] leaning(m: []const f32, y: f32) -> [6]f32 =
+    [m[0], m[1], m[2] - LEAN * m[0], m[3] - LEAN * m[1], m[4] + LEAN * y * m[0], m[5] + LEAN * y * m[1]]
