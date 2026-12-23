@@ -58,7 +58,15 @@ private[ui] struct Cut
         vg.text_extents(t).advance
 
     // Draw `t` from the baseline point `(x, y)`, and answer how far it advanced.
-    private[ui] draw(&self, vg: &plutovg.Canvas, t: string, x: f32, y: f32, pt: f32) -> f32
+    private[ui] draw(&self, pen: *Pen, t: string, x: f32, y: f32, pt: f32) -> f32
+        val about = y - PIVOT * pt
+
+        pen.run(self.face, if self.thicken then WEIGHT * pt else 0.0, if self.lean then Some(about) else None, t, x, y,
+                pt) match
+            Some(moved) -> return moved
+            None -> ()
+
+        val vg = pen.plain()
         var m: [6]f32
 
         vg.set_font(self.face, pt)
@@ -66,7 +74,7 @@ private[ui] struct Cut
         if self.lean
             native.canvas_get_matrix(vg.handle, &m[0])
 
-            val leant = leaning(m[..], y - PIVOT * pt)
+            val leant = leaning(m[..], about)
 
             native.canvas_set_matrix(vg.handle, as_ptr(leant[..]))
 
@@ -203,19 +211,16 @@ private struct Piece
             Pictures(face, glyphs) -> face.advance(glyphs, pt)
             Separator(_, _) -> SEPARATOR * pt
 
-    private draw(&self, vg: &plutovg.Canvas, x: f32, y: f32, pt: f32) -> f32
+    private draw(&self, pen: *Pen, x: f32, y: f32, pt: f32) -> f32
         self.with_ match
-            Outlines(cut) -> cut.draw(vg, self.text, x, y, pt)
+            Outlines(cut) -> cut.draw(pen, self.text, x, y, pt)
             Pictures(face, glyphs) ->
-                var m: [6]f32
-
-                native.canvas_get_matrix(vg.handle, &m[0])
-                face.draw(vg, glyphs, x, y, pt, f32(native_pixel_scale(m[..])))
+                face.draw(pen.plain(), glyphs, x, y, pt, f32(native_pixel_scale(pen.matrix[..])))
                 face.advance(glyphs, pt)
             Separator(c, face) ->
                 val m = face.metrics(pt)
 
-                separate(vg, c, x, y - m.ascent, SEPARATOR * pt, f32(line_height(m)))
+                separate(pen.plain(), c, x, y - m.ascent, SEPARATOR * pt, f32(line_height(m)))
                 SEPARATOR * pt
     end draw
 end Piece
@@ -306,12 +311,12 @@ private[ui] struct Cuts
     // that face's advance, which is nobody's grid: it is centred in the box, and drawn smaller about its
     // baseline where the box is too narrow for it. A Powerline separator is stretched to the box, since
     // its whole purpose is to meet the cells beside it.
-    private[ui] fit(self, vg: &plutovg.Canvas, style: FontStyle, t: string, x: f32, top: f32, w: f32, h: f32,
-                    y: f32, pt: f32)
+    private[ui] fit(self, pen: *Pen, style: FontStyle, t: string, x: f32, top: f32, w: f32, h: f32, y: f32, pt: f32)
+        val vg = pen.vg
         val cut = self.styled[style.index()]
 
         if self.simple(vg, cut, t)
-            cut.draw(vg, t, x, y, pt)
+            cut.draw(pen, t, x, y, pt)
             return
 
         val all = self.pieces(vg, style, t)
@@ -328,16 +333,17 @@ private[ui] struct Cuts
                     foreign = true
 
                     if all.len() == 1
-                        separate(vg, c, x, top, w, h)
+                        separate(pen.plain(), c, x, top, w, h)
                         return
 
         if !foreign || needs <= 0.0
-            self.draw(vg, style, t, x, y, pt)
+            self.draw(pen, style, t, x, y, pt)
             return
 
         if all.len() == 1 && separator(t)
             all[0].with_ match
                 Outlines(c) ->
+                    pen.plain()
                     vg.set_font(c.face, pt)
 
                     val ink = vg.text_extents(t).bounds
@@ -353,22 +359,22 @@ private[ui] struct Cuts
         val size = if needs > w then pt * w / needs else pt
         val wide = if needs > w then w else needs
 
-        self.draw(vg, style, t, x + (w - wide) / 2.0, y, size)
+        self.draw(pen, style, t, x + (w - wide) / 2.0, y, size)
     end fit
 
-    // Draw `t` in `style` from the baseline point `(x, y)`, in the paint already set. The stroke's
-    // width, join and dash are left changed, so a caller saves the canvas around it.
-    private[ui] draw(self, vg: &plutovg.Canvas, style: FontStyle, t: string, x: f32, y: f32, pt: f32)
+    // Draw `t` in `style` from the baseline point `(x, y)`, in the pen's colour.
+    private[ui] draw(self, pen: *Pen, style: FontStyle, t: string, x: f32, y: f32, pt: f32)
+        val vg = pen.vg
         val cut = self.styled[style.index()]
 
         if self.simple(vg, cut, t)
-            cut.draw(vg, t, x, y, pt)
+            cut.draw(pen, t, x, y, pt)
             return
 
         var at = x
 
         for p in self.pieces(vg, style, t)
-            at += p.draw(vg, at, y, pt)
+            at += p.draw(pen, at, y, pt)
 
         // The canvas keeps the last face it was given, and a fallback's bytes go when this does.
         vg.set_font(cut.face, pt)

@@ -34,6 +34,9 @@ struct PlutoCanvas
     private cuts: Cuts
     private styles: Buf[FontStyle]
 
+    // The glyphs drawn so far, kept to be painted again. See `Glyphs`.
+    private[ui] glyphs: Glyphs
+
     // Every size this canvas has drawn at, the one it was made with first, and which of them are in
     // force, innermost last. Empty means the first.
     //
@@ -172,6 +175,9 @@ struct PlutoCanvas
 
         val w = self.cuts.advance(self.vg, at.style, s, at.pt)
 
+        // Text that is never the same twice, a clock's or a log's, would be remembered for good.
+        if at.widths.len() >= WIDTHS then at.widths = map()
+
         at.widths.put(s, w)
         w
     end advance
@@ -270,29 +276,24 @@ impl Canvas for PlutoCanvas
     // drawn from its baseline.
     text(*self, r: Rect, t: string)
         val at = self.now()
+        var p = pen(self.vg, &self.glyphs, self.text_ink(), Some(r))
 
-        self.vg.save()
-        self.path(r, 0)
-        self.vg.clip()
-        self.use(self.text_ink())
-        self.cuts.draw(self.vg, at.style, t, f32(r.x), f32(r.y + at.ascent), at.pt)
-        self.vg.restore()
+        self.cuts.draw(&p, at.style, t, f32(r.x), f32(r.y + at.ascent), at.pt)
+        p.close()
     end text
 
     override text_in(*self, r: Rect, t: string)
         val at = self.now()
+        var p = pen(self.vg, &self.glyphs, self.text_ink(), Some(r))
 
-        self.vg.save()
-        self.path(r, 0)
-        self.vg.clip()
-        self.use(self.text_ink())
-        self.cuts.fit(self.vg, at.style, t, f32(r.x), f32(r.y), f32(r.w), f32(r.h), f32(r.y + at.ascent), at.pt)
-        self.vg.restore()
+        self.cuts.fit(&p, at.style, t, f32(r.x), f32(r.y), f32(r.w), f32(r.h), f32(r.y + at.ascent), at.pt)
+        p.close()
     end text_in
 
     // PlutoVG cuts the clip through the matrix in force, so it lands where the drawing does; the stack
     // keeps it where it lands, beside the pointer it is compared with.
     clip(*self, r: Rect)
+        self.glyphs.clip(self.vg, r)
         self.vg.save()
         self.path(r, 0)
         self.vg.clip()
@@ -300,6 +301,7 @@ impl Canvas for PlutoCanvas
 
     unclip(*self)
         self.vg.restore()
+        self.glyphs.unclip()
         self.clips.pop()
 
     // **A save, a translation and a scale on PlutoVG's own matrix**, so text, strokes, fills, radii
@@ -504,11 +506,10 @@ impl Canvas for PlutoCanvas
     // rounding it would space the letters either side of it unevenly.
     override text_run(*self, x: real, y: int, t: string)
         val at = self.now()
+        var p = pen(self.vg, &self.glyphs, self.text_ink(), None)
 
-        self.vg.save()
-        self.use(self.text_ink())
-        self.cuts.draw(self.vg, at.style, t, f32(x), f32(y + at.ascent), at.pt)
-        self.vg.restore()
+        self.cuts.draw(&p, at.style, t, f32(x), f32(y + at.ascent), at.pt)
+        p.close()
     end text_run
 
     override fill_between(*self, x0: real, x1: real, y: int, h: int, color: u32)
@@ -685,7 +686,7 @@ pluto_canvas(vg: &plutovg.Canvas, face: &plutovg.Font, size: f32, bold: Option[&
 
     sizings.push(sizing(face, size, font_style()))
 
-    PlutoCanvas(vg, face, cuts(face, bold, italic, bold_italic, fallbacks), buf(), sizings, buf(), -1, -1, false,
+    PlutoCanvas(vg, face, cuts(face, bold, italic, bold_italic, fallbacks), buf(), glyphs(), sizings, buf(), -1, -1, false,
                 hits(), clips(), grabbing(), buf(), phases(), buf(), dark(), buf(), keyboard(), chord(),
                 covers(), shaping(), transforms(), tips())
 end pluto_canvas
@@ -706,6 +707,11 @@ end pluto_canvas
 //
 // **The metrics are the regular face's whatever the style**, so a bold word sits on the baseline of the
 // line it is in and does not make the line taller.
+//
+// **`WIDTHS` runs are remembered before they are forgotten and begun again**, which is more than a tree
+// measures in a frame.
+private[ui] const WIDTHS: usize = 65536
+
 struct Sizing
     pt: f32
     style: FontStyle

@@ -1,0 +1,18 @@
+// How long a frame of text takes to draw, with no window: `sysl build . -O2 --lib ..`, then
+// `/usr/bin/time -l ./bench <scene> <frames> <scale> <font.ttf>`.
+package {
+  name    = "bench"
+  version = "0.0.1"
+  sysl    = "0.22.0"
+}
+
+dependencies {
+  syslui  { git = "github.com/sysl-lang/syslui",  version = "0.2.12" }
+  plutovg { git = "github.com/sysl-lang/plutovg", version = "0.2.9" }
+}
+
+requires {
+  os    = true
+  heap  = true
+  posix = true
+}

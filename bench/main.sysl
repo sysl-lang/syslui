@@ -1,0 +1,136 @@
+import sysl.buf.{Buf, buf}
+import sysl.text.{from_utf8, parse_int, parse_real}
+import sh.sysl.plutovg
+import sh.sysl.ui.{Canvas, Highlighted, LineHighlighter, Rect, Size, Span, TextStyle, View, button, code_editor}
+import sh.sysl.ui.{column, document, pluto_canvas, render, row, text}
+
+// Frames of text drawn into memory, for measuring what drawing it costs:
+//
+//     bench <scene> <frames> <scale> <font.ttf> [last.png]
+//
+// The scenes are `terminal` (200 columns by 60 rows, the same every frame), `changing` (the same with one
+// row different every frame), `scrolling` (every row new, every frame), `editor` and `labels`. The clock is left
+// to the caller, since instructions and processor time say more than the wall does on a busy machine:
+// run it with 0 frames as well, and take the difference.
+
+private const ROWS: int = 60
+
+// Rows of a terminal, each drawn as one run as a terminal of plain text is.
+private struct Screen
+    rows: Buf[string]
+
+impl View for Screen
+    measure(&self, c: *Canvas, avail: Size) -> Size = avail
+
+    paint(&self, c: *Canvas, r: Rect)
+        c.clip(r)
+        c.fill(r, 0x101418)
+
+        val h = c.text_size("M").h
+
+        for i in 0..<ROWS
+            c.ink(if i % 3 == 0 then 0xD0D0D0 else 0x80C0FF)
+            c.text(Rect(r.x, r.y + i * h, r.w, h), self.rows[usize(i)])
+            c.unink()
+
+        c.unclip()
+    end paint
+
+private line(n: int) -> string
+    val part = s"let value_${n % 1000} = compute(input, ${n * 7919 % 10007}); // note "
+    val all = part + part + part + part + part
+
+    all[0..<200]
+end line
+
+// A row of words made of letters in no order, so that none is where it was in another row.
+private prose(n: int) -> string
+    var seed = u32(n) *% 2654435761 +% 12345
+    val out: Buf[u8] = buf()
+
+    while out.len() < 200
+        seed = seed *% 1103515245 +% 12345
+
+        val k = (seed >> 16) % 31
+
+        out.push(if k < 26 then u8('a') + u8(k) else ' ')
+
+    from_utf8(out.view()).unwrap()
+end prose
+
+// Colours words by their length, which is work enough for a scene: the grammar is not what is measured.
+private struct Words end Words
+
+impl LineHighlighter for Words
+    initial(*self) -> int = 0
+
+    highlight(*self, line: string, state: int) -> Highlighted
+        val spans: Buf[Span] = buf()
+        val b = line.bytes
+        var from = 0usize
+
+        for i in 0..<b.len
+            if b[i] == ' '
+                if i > from then spans.push(Span(int(from), int(i), if (i - from) % 2 == 0 then 0x2060C0 else 0x207040))
+
+                from = i + 1
+
+        Highlighted(spans, 0)
+    end highlight
+
+private source() -> string
+    var all = ""
+
+    for i in 0..<400
+        all = all + "    " + line(i)[0..<90] + "\n"
+
+    all
+end source
+
+private labels() -> &View
+    var rows: Buf[&View] = buf()
+
+    for i in 0..<30
+        rows.push(row([text(s"Label ${i}").bold(), text("The quick brown fox jumps over the lazy dog"),
+                       text(s"${i * 7919} items").foreground(0x406080), text("Caption").text_style(TextStyle.Caption),
+                       button("Press", () -> ())], spacing = 12))
+
+    column(rows.view(), spacing = 4)
+end labels
+
+main(args: []string)
+    if args.len < 5
+        println("bench <terminal|changing|scrolling|editor|labels> <frames> <scale> <font.ttf> [last.png]")
+        return
+
+    val scene = args[1]
+    val frames = parse_int(args[2]).expect("a number of frames")
+    val scale = parse_real(args[3]).expect("a scale")
+    val r = Rect(0, 0, 1700, 1080)
+    val s = plutovg.surface(int(real(r.w) * scale), int(real(r.h) * scale)).expect("a surface")
+    val vg = plutovg.canvas(s).expect("a canvas")
+
+    vg.scale(f32(scale), f32(scale))
+
+    var c = pluto_canvas(vg, plutovg.font(args[4]).expect("a font"), 14.0)
+    val screen: &Screen = Screen(buf())
+
+    for i in 0..<ROWS do screen.rows.push(line(i))
+
+    val view: &View = scene match
+        "editor" -> code_editor(document(source()), 1, width = r.w, rows = 60, highlighter = Words())
+        "labels" -> labels()
+        _ -> screen
+
+    for n in 0..<frames
+        if scene == "changing"
+            screen.rows[30] = line(n)
+        elif scene == "scrolling"
+            for i in 0..<ROWS do screen.rows[usize(i)] = prose(ROWS * n + i)
+
+        s.clear(1.0, 1.0, 1.0)
+        c.tick(0.016)
+        render(view, &c, r)
+
+    if args.len > 5 then s.write_png(args[5])
+end main

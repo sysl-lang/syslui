@@ -1,0 +1,420 @@
+module sh.sysl.ui
+@tests
+
+import sh.sysl.plutovg
+
+// Text out of the glyphs kept against the same text out of PlutoVG, drawn by hand on a canvas of its own.
+
+private const W: int = 260
+private const H: int = 90
+
+private face_at(paths: []const string) -> &plutovg.Font
+    for p in paths
+        plutovg.font(p) match
+            Some(f) -> return f
+            None -> ()
+
+    panic("a face to draw with")
+end face_at
+
+private sans() -> &plutovg.Font =
+    face_at(["/System/Library/Fonts/Supplemental/Arial.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"])
+
+private mono() -> &plutovg.Font =
+    face_at(["/System/Library/Fonts/Menlo.ttc", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"])
+
+// A surface filled with a colour, and a canvas on it at a scale.
+private sheet(scale: f32, a: f32 = 1.0) -> (&plutovg.Surface, &plutovg.Canvas)
+    val s = plutovg.surface(W, H).unwrap()
+    val vg = plutovg.canvas(s).unwrap()
+
+    s.clear(0.2, 0.5, 0.3, a)
+    vg.scale(scale, scale)
+    (s, vg)
+end sheet
+
+private const INK: u32 = 0xE0A030
+
+private const WORDS: string = "Wavy jumps, (42) & quick//fox"
+
+// `t` as PlutoVG draws it, clipped to `r` as `Canvas.text` clips it.
+private by_hand(vg: &plutovg.Canvas, face: &plutovg.Font, pt: f32, t: string, r: Rect, ink: u32 = INK)
+    vg.save()
+    vg.begin()
+    vg.rect(f32(r.x), f32(r.y), f32(r.w), f32(r.h))
+    vg.clip()
+    vg.rgb(fraction(ink, 16), fraction(ink, 8), fraction(ink, 0))
+    vg.set_font(face, pt)
+    vg.fill_text(t, f32(r.x), f32(r.y + int(face.metrics(pt).ascent)))
+    vg.restore()
+end by_hand
+
+private put(c: *PlutoCanvas, t: string, r: Rect, ink: u32 = INK)
+    c.ink(ink)
+    c.text(r, t)
+    c.unink()
+
+// The largest difference in any channel of any pixel.
+private apart(a: &plutovg.Surface, b: &plutovg.Surface) -> int
+    val (p, q) = (a.data(), b.data())
+    var most = 0
+
+    assert_eq(p.len, q.len)
+
+    for i in 0..<p.len
+        val d = int(p[i]) - int(q[i])
+        val e = if d < 0 then -d else d
+
+        if e > most then most = e
+
+    most
+end apart
+
+// Whether anything was drawn on it.
+private marked(s: &plutovg.Surface) -> bool
+    val b = s.data()
+
+    for i in 4..<b.len
+        if b[i] != b[i % 4] then return true
+
+    false
+end marked
+
+private val BOX: Rect = Rect(6, 4, 120, 40)
+
+@test
+private kept_glyphs_are_what_pluto_draws()
+    for (face, pt) in [(sans(), 13.0f32), (mono(), 14.0f32), (sans(), 22.5f32)]
+        for scale in [1.0f32, 1.25f32, 1.5f32, 2.0f32]
+            val (a, vg) = sheet(scale)
+            val (b, by) = sheet(scale)
+            var c = pluto_canvas(vg, face, pt)
+
+            put(&c, WORDS, BOX)
+            by_hand(by, face, pt, WORDS, BOX)
+            assert(marked(a), "something was drawn")
+            assert(c.glyphs.drawn > 0, "and out of the glyphs kept")
+
+            val d = apart(a, b)
+
+            // Where a point of an outline is rounded the other way, an edge is a 64th of a pixel off.
+            assert(d <= 16, s"${pt} points at ${scale}: ${d}")
+end kept_glyphs_are_what_pluto_draws
+
+@test
+private a_run_drawn_again_draws_no_glyph_again()
+    val (a, vg) = sheet(1.0)
+    val (b, by) = sheet(1.0)
+    var c = pluto_canvas(vg, sans(), 15.0)
+
+    put(&c, WORDS, BOX)
+
+    val n = c.glyphs.drawn
+
+    a.clear(0.2, 0.5, 0.3)
+    put(&c, WORDS, BOX)
+    assert_eq(c.glyphs.drawn, n, "the second time all of them were kept")
+
+    // A line further down is as many whole pixels off, and a colour is no part of what is kept.
+    put(&c, WORDS, Rect(6, 44, 120, 40), 0x0000FF)
+    assert_eq(c.glyphs.drawn, n)
+    by_hand(by, sans(), 15.0, WORDS, BOX)
+    by_hand(by, sans(), 15.0, WORDS, Rect(6, 44, 120, 40), 0x0000FF)
+    assert(apart(a, b) <= 10)
+end a_run_drawn_again_draws_no_glyph_again
+
+@test
+private a_size_and_a_style_have_glyphs_of_their_own()
+    val (a, vg) = sheet(1.0)
+    val (b, by) = sheet(1.0)
+    var c = pluto_canvas(vg, sans(), 12.0)
+
+    put(&c, "Size", Rect(4, 4, 60, 40))
+    c.push_font_size(24.0)
+    put(&c, "Size", Rect(64, 4, 60, 40))
+    c.pop_font_size()
+    put(&c, "Size", Rect(130, 4, 60, 40))
+    by_hand(by, sans(), 12.0, "Size", Rect(4, 4, 60, 40))
+    by_hand(by, sans(), 24.0, "Size", Rect(64, 4, 60, 40))
+    by_hand(by, sans(), 12.0, "Size", Rect(130, 4, 60, 40))
+    assert(apart(a, b) <= 10)
+
+    // Bold is made here, so it is what regular is and more.
+    val n = c.glyphs.drawn
+
+    c.push_font_style(font_style(bold = true))
+    put(&c, "Size", Rect(4, 44, 60, 40))
+    c.pop_font_style()
+    assert_eq(c.glyphs.drawn, n + 8, "four outlines and four strokes")
+end a_size_and_a_style_have_glyphs_of_their_own
+
+// Bold and italic made from the regular face, whose neighbours run into each other.
+@test
+private letters_that_overlap_are_one_shape()
+    val (a, vg) = sheet(2.0)
+    val (b, by) = sheet(2.0)
+    var c = pluto_canvas(vg, sans(), 16.0)
+    val y = f32(4 + int(sans().metrics(16.0).ascent))
+
+    c.push_font_style(font_style(bold = true))
+    put(&c, "ffWAVE", BOX)
+    by_hand(by, sans(), 16.0, "ffWAVE", BOX)
+    by.save()
+    by.begin()
+    by.rect(6.0, 4.0, 120.0, 40.0)
+    by.clip()
+    by.rgb(fraction(INK, 16), fraction(INK, 8), fraction(INK, 0))
+    by.set_font(sans(), 16.0)
+    by.line_width(16.0 * 0.0416667)
+    by.line_join(plutovg.LineJoin.Round)
+    by.stroke_text("ffWAVE", 6.0, y)
+    by.restore()
+
+    val d = apart(a, b)
+
+    assert(c.glyphs.drawn > 0)
+    assert(d <= 24, s"${d}")
+end letters_that_overlap_are_one_shape
+
+@test
+private what_is_kept_has_a_limit()
+    val (a, vg) = sheet(1.0)
+    val (b, by) = sheet(1.0)
+    var c = pluto_canvas(vg, sans(), 12.0)
+
+    c.glyphs.limit = 40000
+
+    for pt in 8..<40
+        c.push_font_size(real(pt))
+        put(&c, WORDS, BOX)
+        c.pop_font_size()
+        assert(c.glyphs.held <= 40000, s"${c.glyphs.held} held at ${pt}")
+
+    // Too little for one size, and what is drawn is no different.
+    c.glyphs.limit = 5000
+    a.clear(0.2, 0.5, 0.3)
+    put(&c, WORDS, BOX)
+    by_hand(by, sans(), 12.0, WORDS, BOX)
+    assert(apart(a, b) <= 10)
+
+    // What was dropped is drawn again when it is wanted.
+    c.glyphs.limit = KEPT
+    put(&c, WORDS, BOX)
+
+    val n = c.glyphs.drawn
+
+    put(&c, WORDS, BOX)
+    assert_eq(c.glyphs.drawn, n)
+end what_is_kept_has_a_limit
+
+@test
+private more_sizes_than_are_kept_are_still_drawn()
+    val (a, vg) = sheet(1.0)
+    val (b, by) = sheet(1.0)
+    var c = pluto_canvas(vg, sans(), 12.0)
+
+    for k in 0..<200
+        c.push_transform(1.0 + real(k) / 200.0, 0.0, 0.0)
+        put(&c, "ab", BOX)
+        c.pop_transform()
+
+    a.clear(0.2, 0.5, 0.3)
+    put(&c, "ab", BOX)
+    by_hand(by, sans(), 12.0, "ab", BOX)
+    assert(apart(a, b) <= 10)
+end more_sizes_than_are_kept_are_still_drawn
+
+@test
+private a_clip_cuts_kept_glyphs_as_it_cuts_everything()
+    val (a, vg) = sheet(1.0)
+    val (b, by) = sheet(1.0)
+    var c = pluto_canvas(vg, sans(), 20.0)
+
+    // Through the middle of letters on all four sides, by two clips and the run's own box.
+    c.clip(Rect(15, 9, 200, 50))
+    c.clip(Rect(0, 0, 90, 18))
+    put(&c, WORDS, BOX)
+    c.unclip()
+    c.unclip()
+    by.save()
+    by.begin()
+    by.rect(15.0, 9.0, 75.0, 9.0)
+    by.clip()
+    by_hand(by, sans(), 20.0, WORDS, BOX)
+    by.restore()
+    assert(marked(a))
+    assert(apart(a, b) <= 10)
+
+    // And both are gone.
+    put(&c, WORDS, BOX)
+    by_hand(by, sans(), 20.0, WORDS, BOX)
+    assert(apart(a, b) <= 20, "drawn twice over in the middle")
+end a_clip_cuts_kept_glyphs_as_it_cuts_everything
+
+// A clip at half a pixel lets half of it through, which is PlutoVG's to work out.
+@test
+private a_clip_through_a_pixel_is_left_to_pluto()
+    val (a, vg) = sheet(1.5)
+    val (b, by) = sheet(1.5)
+    var c = pluto_canvas(vg, sans(), 20.0)
+    val cut = Rect(7, 9, 81, 6)
+
+    put(&c, WORDS, cut)
+    by_hand(by, sans(), 20.0, WORDS, cut)
+    assert(marked(a))
+    assert_eq(apart(a, b), 0, "pixel for pixel")
+end a_clip_through_a_pixel_is_left_to_pluto
+
+@test
+private a_run_past_the_edges_is_cut_there()
+    val (a, vg) = sheet(1.0)
+    val (b, by) = sheet(1.0)
+    var c = pluto_canvas(vg, sans(), 30.0)
+
+    for r in [Rect(-40, -12, 400, 60), Rect(200, 70, 400, 60), Rect(-5000, 20, 100, 60), Rect(9000000, 9000000, 50, 50),
+              Rect(20, 20, 0, 30), Rect(20, 20, 30, 0)]
+        put(&c, WORDS, r)
+        by_hand(by, sans(), 30.0, WORDS, r)
+
+    assert(marked(a))
+    assert(apart(a, b) <= 10)
+end a_run_past_the_edges_is_cut_there
+
+@test
+private text_over_what_is_see_through_leaves_it_so()
+    for ground in [0.0f32, 0.4f32]
+        val (a, vg) = sheet(1.0, ground)
+        val (b, by) = sheet(1.0, ground)
+        var c = pluto_canvas(vg, sans(), 20.0)
+
+        put(&c, WORDS, BOX)
+        by_hand(by, sans(), 20.0, WORDS, BOX)
+        assert(marked(a))
+        assert(apart(a, b) <= 10)
+end text_over_what_is_see_through_leaves_it_so
+
+@test
+private a_transform_scales_and_moves_kept_glyphs()
+    val (a, vg) = sheet(1.0)
+    val (b, by) = sheet(1.0)
+    var c = pluto_canvas(vg, sans(), 14.0)
+
+    c.push_transform(1.3, 10.25, 3.5)
+    put(&c, WORDS, BOX)
+    c.push_transform(0.5, 20.0, 60.0)
+    put(&c, WORDS, BOX)
+    c.pop_transform()
+    c.pop_transform()
+    by.translate(10.25, 3.5)
+    by.scale(1.3, 1.3)
+    by_hand(by, sans(), 14.0, WORDS, BOX)
+    by.translate(20.0, 60.0)
+    by.scale(0.5, 0.5)
+    by_hand(by, sans(), 14.0, WORDS, BOX)
+    assert(c.glyphs.drawn > 0)
+    assert(apart(a, b) <= 10)
+end a_transform_scales_and_moves_kept_glyphs
+
+// What the program did to its own canvas before this one was made over it.
+@test
+private a_canvas_with_its_own_clip_or_opacity_is_left_to_pluto()
+    for k in 0..<4
+        val (a, vg) = sheet(1.0)
+        val (b, by) = sheet(1.0)
+
+        for v in [vg, by]
+            k match
+                0 -> v.opacity(0.5)
+                1 -> v.operator(plutovg.Operator.Xor)
+                2 ->
+                    v.circle(60.0, 20.0, 25.0)
+                    v.clip()
+                _ -> v.rotate(0.1)
+
+        var c = pluto_canvas(vg, sans(), 20.0)
+
+        put(&c, WORDS, BOX)
+        by_hand(by, sans(), 20.0, WORDS, BOX)
+        assert(marked(a))
+        assert_eq(c.glyphs.drawn, 0)
+        assert_eq(apart(a, b), 0, s"pixel for pixel, ${k}")
+end a_canvas_with_its_own_clip_or_opacity_is_left_to_pluto
+
+@test
+private a_glyph_too_large_to_keep_is_drawn()
+    val (a, vg) = sheet(1.0)
+    val (b, by) = sheet(1.0)
+    var c = pluto_canvas(vg, sans(), 300.0)
+    val r = Rect(0, -120, 260, 400)
+
+    put(&c, "iW", r)
+    by_hand(by, sans(), 300.0, "iW", r)
+    assert(marked(a))
+    assert_eq(apart(a, b), 0, "pixel for pixel, and the i not drawn twice")
+end a_glyph_too_large_to_keep_is_drawn
+
+// A face opened after another is gone may be given its address, and must not be given its glyphs.
+@test
+private a_face_that_is_gone_leaves_none_of_its_glyphs_to_the_next()
+    val (a, vg) = sheet(1.0)
+    val (b, by) = sheet(1.0)
+    var kept = glyphs()
+
+    for k in 0..<12
+        val face = if k % 2 == 0 then sans() else mono()
+        var p = pen(vg, &kept, INK, Some(BOX))
+
+        a.clear(0.2, 0.5, 0.3)
+        b.clear(0.2, 0.5, 0.3)
+        assert(p.run(face, 0.0, None, "Gone", 6.0, 24.0, 18.0).is_some())
+        p.close()
+        by.rgb(fraction(INK, 16), fraction(INK, 8), fraction(INK, 0))
+        by.set_font(face, 18.0)
+        by.fill_text("Gone", 6.0, 24.0)
+        assert(marked(a))
+        assert(apart(a, b) <= 10, s"face ${k}")
+end a_face_that_is_gone_leaves_none_of_its_glyphs_to_the_next
+
+// A window that changes its size gives the canvas another surface.
+@test
+private glyphs_are_painted_on_the_surface_the_canvas_has_now()
+    val (a, vg) = sheet(1.0)
+    var c = pluto_canvas(vg, sans(), 20.0)
+
+    put(&c, WORDS, BOX)
+
+    val n = c.glyphs.drawn
+    val small = plutovg.surface(30, 20).unwrap()
+
+    a.clear(0.2, 0.5, 0.3)
+    small.clear(0.2, 0.5, 0.3)
+    c.vg = plutovg.canvas(small).unwrap()
+    put(&c, WORDS, BOX)
+    assert(marked(small) && !marked(a))
+    assert_eq(c.glyphs.drawn, n)
+end glyphs_are_painted_on_the_surface_the_canvas_has_now
+
+@test
+private a_run_answers_how_far_pluto_would_have_moved()
+    val (_, vg) = sheet(1.0)
+    val (_, by) = sheet(1.0)
+    var kept = glyphs()
+    var p = pen(vg, &kept, INK, None)
+
+    by.set_font(sans(), 17.0)
+
+    for t in ["", " ", "\t", "Wavy jumps", "é漢\u{FFFF}"]
+        assert_eq(p.run(sans(), 0.0, None, t, 3.0, 24.0, 17.0).unwrap(), by.fill_text(t, 3.0, 24.0), t)
+end a_run_answers_how_far_pluto_would_have_moved
+
+@test
+private measured_runs_are_not_remembered_for_good()
+    val (_, vg) = sheet(1.0)
+    var c = pluto_canvas(vg, sans(), 20.0)
+    val w = c.text_size("0").w
+
+    for i in 0..<int(WIDTHS) + 10 do c.text_size(s"${i}")
+
+    assert(c.sizings[0].widths.len() <= WIDTHS)
+    assert_eq(c.text_size("0").w, w)
+end measured_runs_are_not_remembered_for_good

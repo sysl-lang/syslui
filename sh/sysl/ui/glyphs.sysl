@@ -1,0 +1,616 @@
+module sh.sysl.ui
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.math.Float
+import sysl.raw.ptr_cast
+import sysl.slices.{as_mut_ptr, as_ptr}
+import sh.sysl.plutovg
+import sh.sysl.plutovg.c as native
+
+// Glyphs kept as they come out of the rasterizer, and runs of text put together from them.
+//
+// **PlutoVG fills a run as one path**, tracing every outline again each time and looking for each piece of
+// each edge along the whole row of pixels, so a run costs the square of its length: a terminal's screen
+// of text took a sixth of a second. Here a glyph is drawn once, by PlutoVG, into a small surface, and
+// what is kept is how much of each pixel it covered. A run is then those masks laid side by side and
+// painted straight into the canvas's pixels, with the arithmetic PlutoVG paints a colour with.
+//
+// **A glyph is kept at each 1024th of a pixel it is asked for at**, and the rasterizer rounds outlines to
+// 64ths. So nearly every point of a letter is rounded to where it would have been, and the spacing is not
+// rounded at all: every glyph is placed from the run's own unrounded position. A point that does fall the
+// other way moves an edge by a 64th, and now and then has the rasterizer cut a curve into one piece more or
+// less, which shows in single pixels. A coarser grid is hardly faster, and has more of those.
+//
+// **What this cannot do exactly it leaves to PlutoVG**: glyphs too large to keep, a canvas that is turned,
+// an operator or an opacity somebody set, and a clip that covers part of a pixel a glyph is on.
+
+// The steps in a pixel that a glyph is kept at, as a power of two, and how many of the high bits of a step
+// find where its mask is looked for.
+private const FINE: int = 10
+private const STEPS: int = 1024
+private const COARSE: int = 8
+
+// The width and height of the surface glyphs are drawn into, and so the largest one kept.
+private const SIDE: int = 192
+
+// How many bytes of glyphs are kept before the ones longest unused are dropped, and how many settings.
+private[ui] const KEPT: usize = 16777216
+private const SETTINGS: usize = 64
+
+// What a mask and a glyph take beside their pixels, as near as matters.
+private const MASK_COST: usize = 96
+private const GLYPH_COST: usize = 2300
+
+// How much of each pixel something covers, and where it lies from the pixel its origin is in.
+private struct Mask
+    x: int
+    y: int
+    w: int
+    h: int
+    cover: Buf[u8]
+
+    // The step it was drawn at, and the next one looked for in the same place.
+    step: int
+    next: Option[&Mask]
+end Mask
+
+// One character at one setting: how far it advances, and its masks by the high bits of the step across, the
+// outline's and the stroke's that thickens it.
+private struct Glyph
+    text: string
+    advance: f32
+
+    // Whether it has no outline, as a space has none.
+    blank: bool
+
+    fills: Buf[Option[&Mask]]
+    strokes: Buf[Option[&Mask]]
+end Glyph
+
+// A face at a size, through the scale and lean of a matrix, `down` steps below a whole pixel.
+//
+// **The face is held and not only named**, so that another opened after it is gone cannot be taken for it.
+private struct Setting
+    face: &plutovg.Font
+    pt: f32
+    thick: f32
+    a: f32
+    c: f32
+    d: f32
+    down: int
+
+    // ASCII by its code, and everything else.
+    ascii: Buf[Option[&Glyph]]
+    others: Map[u32, &Glyph]
+
+    held: usize
+    used: u64
+
+    private is(&self, face: &plutovg.Font, pt: f32, thick: f32, m: *const f32, down: int) -> bool =
+        self.face.handle == face.handle && self.pt == pt && self.thick == thick && self.a == m[0] &&
+        self.c == m[2] && self.d == m[3] && self.down == down
+
+    private forget(&self)
+        self.ascii = nothing(128)
+        self.others = map()
+        self.held = 0
+end Setting
+
+private nothing[T](n: usize) -> Buf[Option[&T]]
+    val out: Buf[Option[&T]] = buf()
+
+    out.reserve(n)
+
+    for _ in 0..<n do out.push(None)
+
+    out
+end nothing
+
+// A mask and the pixel its corner lands on.
+private struct Laid
+    mask: &Mask
+    x: int
+    y: int
+
+    private box(self) -> Pixels = Pixels(self.x, self.y, self.x + self.mask.w, self.y + self.mask.h)
+end Laid
+
+// Pixels from `(x0, y0)` up to `(x1, y1)`.
+private struct Pixels
+    x0: int
+    y0: int
+    x1: int
+    y1: int
+
+    private meet(self, o: Pixels) -> Pixels =
+        Pixels(greater(self.x0, o.x0), greater(self.y0, o.y0), lesser(self.x1, o.x1), lesser(self.y1, o.y1))
+
+    private empty(self) -> bool = self.x1 <= self.x0 || self.y1 <= self.y0
+
+    private holds(self, o: Pixels) -> bool = o.x0 >= self.x0 && o.y0 >= self.y0 && o.x1 <= self.x1 && o.y1 <= self.y1
+end Pixels
+
+private lesser(a: int, b: int) -> int = if a < b then a else b
+private greater(a: int, b: int) -> int = if a > b then a else b
+
+// A clip: the pixels all of which it lets through, and those any of which it does.
+private struct Window
+    full: Pixels
+    part: Pixels
+
+    private meet(self, o: Window) -> Window = Window(self.full.meet(o.full), self.part.meet(o.part))
+end Window
+
+private[ui] struct Glyphs
+    // The most bytes kept.
+    private[ui] limit: usize
+
+    private settings: Buf[&Setting]
+    private[ui] held: usize
+    private clock: u64
+
+    // How many masks have been drawn, for a test to see what was kept.
+    private[ui] drawn: usize
+
+    // The surface a glyph is drawn into, made for the first.
+    private pad: Option[(&plutovg.Surface, &plutovg.Canvas)]
+
+    // The run being put together, and the coverage of glyphs that share pixels.
+    private fills: Buf[Laid]
+    private strokes: Buf[Laid]
+    private sum: Buf[u8]
+
+    // The clips in force, innermost last, each already met with those outside it.
+    private windows: Buf[Window]
+
+    // Whether the canvas came with a clip of somebody else's, whose shape nothing says.
+    private foreign: bool
+
+    // The clip `r`, pushed. The matrix is the one PlutoVG is about to cut it through.
+    private[ui] clip(*self, vg: &plutovg.Canvas, r: Rect)
+        val around = self.window(vg)
+        var m: [6]f32
+
+        native.canvas_get_matrix(vg.handle, &m[0])
+        self.windows.push(around.meet(window_of(&m[0], r)))
+    end clip
+
+    private[ui] unclip(*self)
+        self.windows.pop()
+        ()
+
+    // The clip in force. **With none pushed the canvas itself is asked**, whose clip is then either the
+    // whole surface or one it was given by the program.
+    private window(*self, vg: &plutovg.Canvas) -> Window
+        val n = self.windows.len()
+
+        if n > 0 then return self.windows[n - 1]
+
+        val s = native.canvas_get_surface(vg.handle)
+        val all = Pixels(0, 0, native.surface_get_width(s), native.surface_get_height(s))
+        val e = vg.clip_extents()
+
+        self.foreign = e.x != 0.0 || e.y != 0.0 || e.w != f32(all.x1) || e.h != f32(all.y1)
+
+        Window(all, all)
+    end window
+
+    // The setting for these, found or begun.
+    private setting(*self, face: &plutovg.Font, pt: f32, thick: f32, m: *const f32, down: int) -> &Setting
+        self.clock += 1
+
+        for s in self.settings
+            if s.is(face, pt, thick, m, down)
+                s.used = self.clock
+                return s
+
+        if self.settings.len() >= SETTINGS then self.drop_oldest()
+
+        val made: &Setting = Setting(face, pt, thick, m[0], m[2], m[3], down, nothing(128), map(), 0, self.clock)
+
+        self.settings.push(made)
+        made
+    end setting
+
+    private drop_oldest(*self)
+        var at = 0usize
+
+        for i in 1..<self.settings.len()
+            if self.settings[i].used < self.settings[at].used then at = i
+
+        self.held -= self.settings[at].held
+        self.settings.swap_remove(at)
+        ()
+    end drop_oldest
+
+    // Room for `n` more bytes of `s`: the settings longest unused go first, and then what `s` has itself.
+    private room(*self, s: &Setting, n: usize)
+        while self.held + n > self.limit && self.settings.len() > 1
+            self.drop_oldest()
+
+        if self.held + n > self.limit
+            self.held -= s.held
+            s.forget()
+
+        s.held += n
+        self.held += n
+    end room
+
+    // The surface glyphs are drawn into and its canvas, whose colour and joins never change.
+    private easel(*self) -> Option[(&plutovg.Surface, &plutovg.Canvas)]
+        if self.pad.is_none()
+            val s = plutovg.surface(SIDE, SIDE)?
+            val vg = plutovg.canvas(s)?
+
+            vg.rgb(1.0, 1.0, 1.0)
+            vg.line_join(plutovg.LineJoin.Round)
+            self.pad = Some((s, vg))
+
+        self.pad
+    end easel
+
+    // The glyph for `c`, whose text is `t`.
+    private glyph(*self, s: &Setting, c: u32, t: string) -> Option[&Glyph]
+        if c < 128
+            s.ascii[usize(c)] match
+                Some(g) -> return Some(g)
+                None -> ()
+        else
+            s.others.get(c) match
+                Some(g) -> return Some(g)
+                None -> ()
+
+        val (_, vg) = self.easel()?
+
+        vg.set_font(s.face, s.pt)
+
+        // Its own copy, or it would keep the whole of the run it was first met in.
+        val e = vg.text_extents(t)
+
+        // An outline with no height is not blank: a stroke makes a line of it.
+        val made: &Glyph = Glyph(t.copy(), e.advance, e.bounds.w == 0.0 && e.bounds.h == 0.0, nothing(1usize << COARSE),
+                                 if s.thick > 0.0 then nothing(1usize << COARSE) else buf())
+
+        self.room(s, if s.thick > 0.0 then 2 * GLYPH_COST else GLYPH_COST)
+
+        if c < 128 then s.ascii[usize(c)] = Some(made) else s.others.put(c, made)
+
+        Some(made)
+    end glyph
+
+    // `g` as it covers pixels `step` steps right of one, or None where it is too large to keep.
+    private mask(*self, s: &Setting, g: &Glyph, step: int, stroke: bool) -> Option[&Mask]
+        val into = if stroke then g.strokes else g.fills
+
+        val slot = usize(step >> (FINE - COARSE))
+        var known = into[slot]
+
+        while known is Some(m)
+            if m.step == step then return Some(m)
+
+            known = m.next
+
+        val made: &Mask = self.draw(s, g, step, stroke)?
+
+        self.drawn += 1
+        self.room(s, made.cover.len() + MASK_COST)
+        made.next = into[slot]
+        into[slot] = Some(made)
+        Some(made)
+    end mask
+
+    private draw(*self, s: &Setting, g: &Glyph, step: int, stroke: bool) -> Option[Mask]
+        val (surface, vg) = self.easel()?
+
+        vg.set_font(s.face, s.pt)
+
+        val ink = vg.text_extents(g.text).bounds
+        val pad = if stroke then s.thick else 0.0f32
+        val (l, t, r, b) = (ink.x - pad, ink.y - pad, ink.x + ink.w + pad, ink.y + ink.h + pad)
+        val lean = (s.c * t, s.c * b)
+        val right = f32(step) / f32(STEPS)
+        val below = f32(s.down) / f32(STEPS)
+
+        // A pixel more on every side, for the rounding.
+        val x0 = (s.a * l + lesser_of(lean.0, lean.1) + right).floor() - 1.0
+        val y0 = (s.d * t + below).floor() - 1.0
+        val x1 = (s.a * r + greater_of(lean.0, lean.1) + right).ceil() + 1.0
+        val y1 = (s.d * b + below).ceil() + 1.0
+
+        if !(x1 - x0 <= f32(SIDE) && y1 - y0 <= f32(SIDE)) then return None
+
+        val m = [s.a, 0.0f32, s.c, s.d, right - x0, below - y0]
+        val (w, h) = (usize(int(x1 - x0)), usize(int(y1 - y0)))
+        val data = surface.data()
+        val row = usize(surface.stride())
+
+        for y in 0..<h
+            wipe(&data[y * row], 4 * w)
+
+        native.canvas_set_matrix(vg.handle, as_ptr(m[..]))
+
+        if stroke
+            vg.line_width(s.thick)
+            vg.stroke_text(g.text, 0.0, 0.0)
+        else
+            vg.fill_text(g.text, 0.0, 0.0)
+
+        // Painted white and opaque, so a pixel's alpha is how much of it was covered.
+        var (left, top, over, under) = (w, h, 0usize, 0usize)
+
+        for y in 0..<h
+            for x in 0..<w
+                if data[y * row + 4 * x + 3] != 0
+                    if x < left then left = x
+                    if x >= over then over = x + 1
+                    if y < top then top = y
+
+                    under = y + 1
+
+        val cover: Buf[u8] = buf()
+
+        if over <= left then return Some(Mask(0, 0, 0, 0, cover, step, None))
+
+        cover.reserve((over - left) * (under - top))
+
+        for y in top..<under
+            for x in left..<over
+                cover.push(data[y * row + 4 * x + 3])
+
+        Some(Mask(int(x0) + int(left), int(y0) + int(top), int(over - left), int(under - top), cover, step, None))
+    end draw
+
+    // Paint `t` from the baseline point `(x, y)` in `color`, inside `window`, through `m`, and answer how
+    // far it advanced. **None where it is PlutoVG's to draw, and then nothing has been painted.**
+    private run(*self, vg: &plutovg.Canvas, face: &plutovg.Font, thick: f32, t: string, x: f32, y: f32, pt: f32,
+                m: *const f32, window: Window, color: u32) -> Option[f32]
+        if self.foreign || m[1] != 0.0 || !(m[0] > 0.0) || !(m[3] > 0.0) then return None
+
+        // A point further off than this is not on any surface, and would not fit an `int`.
+        val (far_x, far_y) = (m[0] * x + m[2] * y + m[4], m[3] * y + m[5])
+
+        if !(far_x.abs() < 1.0e6 && far_y.abs() < 1.0e6) then return None
+        if native.canvas_get_opacity(vg.handle) != 1.0 then return None
+        if native.canvas_get_operator(vg.handle) != plutovg.Operator.SrcOver.code() then return None
+
+        val down = steps(far_y)
+        val s = self.setting(face, pt, thick, m, down & (STEPS - 1))
+        val line = down >> FINE
+        val b = t.bytes
+        var at = 0usize
+        var moved: f32 = 0.0
+
+        self.fills.clear()
+        self.strokes.clear()
+
+        for c in t.chars
+            val next = next_char(b, at)
+            val g = self.glyph(s, u32(c), t[at..<next])?
+
+            if !g.blank
+                val across = steps((x + moved) * m[0] + y * m[2] + m[4])
+                val step = across & (STEPS - 1)
+
+                if !lay(self.fills, self.mask(s, g, step, false)?, across >> FINE, line, window) then return None
+
+                if thick > 0.0
+                    if !lay(self.strokes, self.mask(s, g, step, true)?, across >> FINE, line, window) then return None
+
+            moved += g.advance
+            at = next
+
+        val to = native.canvas_get_surface(vg.handle)
+        val sheet = Sheet(native.surface_get_data(to), usize(native.surface_get_stride(to)), window.full,
+                          0xFF000000 | color & 0xFFFFFF)
+
+        // The strokes over the fills, as filling the run and then stroking it leaves them.
+        self.paint(sheet, self.fills)
+        self.paint(sheet, self.strokes)
+        Some(moved)
+    end run
+
+    // Paint what was laid. **Glyphs that share a pixel are added together before any of it is painted**,
+    // since they are one path to PlutoVG: painted one after the other, the seam would be lighter.
+    private paint(*self, sheet: Sheet, laid: Buf[Laid])
+        val n = laid.len()
+        var i = 0usize
+
+        while i < n
+            var box = laid[i].box()
+            var k = i + 1
+
+            while k < n && laid[k].x < box.x1 && laid[k].x + laid[k].mask.w > box.x0
+                val b = laid[k].box()
+
+                box = Pixels(lesser(box.x0, b.x0), lesser(box.y0, b.y0), greater(box.x1, b.x1), greater(box.y1, b.y1))
+                k += 1
+
+            if k == i + 1
+                sheet.paint(as_ptr(laid[i].mask.cover.view()), box)
+            else
+                val row = usize(box.x1 - box.x0)
+                val size = row * usize(box.y1 - box.y0)
+
+                if self.sum.len() < size
+                    self.sum.reserve(size)
+
+                    while self.sum.len() < size do self.sum.push(0)
+
+                val sum = as_mut_ptr(self.sum.view_mut())
+
+                wipe(sum, size)
+
+                for j in i..<k
+                    val l = laid[j]
+                    val from = usize(l.y - box.y0) * row + usize(l.x - box.x0)
+
+                    add(&sum[from], row, as_ptr(l.mask.cover.view()), usize(l.mask.w), usize(l.mask.h))
+
+                sheet.paint(sum, box)
+
+            i = k
+    end paint
+end Glyphs
+
+private[ui] glyphs(limit: usize = KEPT) -> Glyphs =
+    Glyphs(limit, buf(), 0, 0, 0, None, buf(), buf(), buf(), buf(), false)
+
+// `v` in steps of a pixel, to the nearest.
+private steps(v: f32) -> int = int((v * f32(STEPS)).round())
+
+private lesser_of(a: f32, b: f32) -> f32 = if a < b then a else b
+private greater_of(a: f32, b: f32) -> f32 = if a > b then a else b
+
+// Put `m` into `into` where any of it shows, its origin in the pixel `(x, y)`. False where the clip covers
+// part of a pixel it may be on.
+private lay(into: Buf[Laid], m: &Mask, x: int, y: int, window: Window) -> bool
+    if m.w == 0 then return true
+
+    val l = Laid(m, x + m.x, y + m.y)
+    val shown = l.box().meet(window.part)
+
+    if shown.empty() then return true
+
+    if !window.full.holds(shown) then return false
+
+    into.push(l)
+    true
+end lay
+
+// An edge in 64ths of a pixel, as the rasterizer rounds it. **Kept to what an `int` of them can hold**: a
+// clip a million pixels off is as good as one further.
+private edge(v: f32) -> int = int(((if v < -1.0e6 then -1.0e6 elif v > 1.0e6 then 1.0e6 else v) * 64.0).round())
+
+// What `r` lets through once `m` has placed it.
+private window_of(m: *const f32, r: Rect) -> Window
+    // Turned, it has no whole pixels that can be told from here.
+    if m[1] != 0.0 || m[2] != 0.0
+        val all = Pixels(-0x1000000, -0x1000000, 0x1000000, 0x1000000)
+
+        return Window(Pixels(0, 0, 0, 0), all)
+
+    val (ax, bx) = (edge(f32(r.x) * m[0] + m[4]), edge(f32(r.right()) * m[0] + m[4]))
+    val (ay, by) = (edge(f32(r.y) * m[3] + m[5]), edge(f32(r.bottom()) * m[3] + m[5]))
+    val (x0, x1) = (lesser(ax, bx), greater(ax, bx))
+    val (y0, y1) = (lesser(ay, by), greater(ay, by))
+
+    Window(Pixels((x0 + 63) >> 6, (y0 + 63) >> 6, x1 >> 6, y1 >> 6),
+           Pixels(x0 >> 6, y0 >> 6, (x1 + 63) >> 6, (y1 + 63) >> 6))
+end window_of
+
+// ## Painting
+//
+// Everything below is PlutoVG's own arithmetic for a colour laid over what is there, four channels in two
+// halves, so that a glyph out of here and one out of it are the same pixels.
+
+// Where a run is painted: the pixels, the clip and the colour.
+private struct Sheet
+    data: *u8
+    stride: usize
+    clip: Pixels
+    color: u32
+
+    // Paint the colour through `cover`, whose rows are as wide as `box`, where `box` is inside the clip.
+    private paint(self, cover: *const u8, box: Pixels)
+        val shown = box.meet(self.clip)
+
+        if shown.empty() then return
+
+        val row = usize(box.x1 - box.x0)
+        val n = usize(shown.x1 - shown.x0)
+
+        for y in shown.y0..<shown.y1
+            val to: *u32 = ptr_cast(&self.data[usize(y) * self.stride + 4 * usize(shown.x0)])
+
+            over(to, &cover[usize(y - box.y0) * row + usize(shown.x0 - box.x0)], n, self.color)
+    end paint
+end Sheet
+
+// `x` by `a` over 255, each channel rounded to the nearest.
+private scaled(x: u32, a: u32) -> u32
+    val t = (x & 0xFF00FF) *% a
+    val u = ((x >> 8) & 0xFF00FF) *% a
+
+    ((t +% ((t >> 8) & 0xFF00FF) +% 0x800080) >> 8) & 0xFF00FF | (u +% ((u >> 8) & 0xFF00FF) +% 0x800080) & 0xFF00FF00
+end scaled
+
+// `color`, which is opaque, over `n` pixels, each covered by so much of 255. **No branch on the coverage**:
+// none and all come out exactly, and a loop without one is done several pixels at a time.
+private over(to: *u32, cover: *const u8, n: usize, color: u32)
+    for i in 0..<n
+        val a = u32(cover[i])
+
+        to[i] = scaled(color, a) +% scaled(to[i], 255 -% a)
+end over
+
+// Add a mask into a wider one, no pixel past covered.
+private add(to: *u8, row: usize, cover: *const u8, w: usize, h: usize)
+    for y in 0..<h
+        for x in 0..<w
+            to[y * row + x] = to[y * row + x] +| cover[y * w + x]
+end add
+
+private wipe(at: *u8, n: usize)
+    for i in 0..<n do at[i] = 0
+
+// ## A run being drawn
+
+// What a run is drawn with: from the glyphs kept here, or on PlutoVG with its colour and clip set, which
+// is done for the first piece that needs it and undone by `close`.
+private[ui] struct Pen
+    vg: &plutovg.Canvas
+    glyphs: *Glyphs
+    color: u32
+
+    // The run's own box, which it is cut to.
+    within: Option[Rect]
+
+    matrix: [6]f32
+    private window: Window
+    private open: bool
+
+    // The canvas, ready to be drawn on.
+    private[ui] plain(*self) -> &plutovg.Canvas
+        if !self.open
+            self.open = true
+            self.vg.save()
+
+            if self.within is Some(r)
+                self.vg.begin()
+                self.vg.rect(f32(r.x), f32(r.y), f32(r.w), f32(r.h))
+                self.vg.clip()
+
+            self.vg.rgb(fraction(self.color, 16), fraction(self.color, 8), fraction(self.color, 0))
+
+        self.vg
+    end plain
+
+    private[ui] close(*self)
+        if self.open then self.vg.restore()
+
+        self.open = false
+
+    // `t` from the baseline point `(x, y)`, its outlines thickened by a stroke `thick` wide and leaned as
+    // `lean` says, or None where PlutoVG has to.
+    private[ui] run(*self, face: &plutovg.Font, thick: f32, lean: Option[f32], t: string, x: f32, y: f32,
+                    pt: f32) -> Option[f32]
+        var m = self.matrix
+
+        if lean is Some(about) then m = leaning(self.matrix[..], about)
+
+        self.glyphs.run(self.vg, face, thick, t, x, y, pt, &m[0], self.window, self.color)
+    end run
+end Pen
+
+private[ui] pen(vg: &plutovg.Canvas, glyphs: *Glyphs, color: u32, within: Option[Rect]) -> Pen
+    var m: [6]f32
+
+    native.canvas_get_matrix(vg.handle, &m[0])
+
+    var window = glyphs.window(vg)
+
+    if within is Some(r) then window = window.meet(window_of(&m[0], r))
+
+    Pen(vg, glyphs, color, within, m, window, false)
+end pen
