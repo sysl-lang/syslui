@@ -30,6 +30,10 @@ struct PlutoCanvas
 
     face: &plutovg.Font
 
+    // The faces the other styles are drawn with, and the styles pushed, innermost last. See `Cuts`.
+    private cuts: Cuts
+    private styles: Buf[FontStyle]
+
     // Every size this canvas has drawn at, the one it was made with first, and which of them are in
     // force, innermost last. Empty means the first.
     //
@@ -135,20 +139,28 @@ struct PlutoCanvas
         self.anim.tick(dt)
         self.tips.tick(dt)
 
-    // The size in force, with everything a run drawn at it needs.
+    // The size and the style in force, with everything a run drawn in them needs.
     private now(*self) -> &Sizing
         val v = self.sized.view()
+        val plain = self.sizings.view()[if v.len == 0 then 0 else v[v.len - 1]]
+        val style = style_in(self.styles)
 
-        self.sizings.view()[if v.len == 0 then 0 else v[v.len - 1]]
+        if style == plain.style then return plain
 
-    // Where `pt` sits in `sizings`, reading the face's metrics at it the first time it is asked for.
-    private sizing_of(*self, pt: f32) -> usize
+        // Before the view is taken, because it may add one.
+        val at = self.sizing_of(plain.pt, style)
+
+        self.sizings.view()[at]
+    end now
+
+    // Where `pt` in `style` sits in `sizings`, reading the face's metrics the first time it is asked for.
+    private sizing_of(*self, pt: f32, style: FontStyle) -> usize
         val known = self.sizings.view()
 
         for i in 0..<known.len
-            if known[i].pt == pt then return i
+            if known[i].pt == pt && known[i].style == style then return i
 
-        self.sizings.push(sizing(self.face, pt))
+        self.sizings.push(sizing(self.face, pt, style))
         known.len
     end sizing_of
 
@@ -251,8 +263,7 @@ impl Canvas for PlutoCanvas
         self.path(r, 0)
         self.vg.clip()
         self.use(self.text_ink())
-        self.vg.set_font(self.face, at.pt)
-        self.vg.fill_text(t, f32(r.x), f32(r.y + at.ascent))
+        self.cuts.draw(self.vg, at.style, t, f32(r.x), f32(r.y + at.ascent), at.pt)
         self.vg.restore()
     end text
 
@@ -435,27 +446,33 @@ impl Canvas for PlutoCanvas
 
     override font_size(*self) -> real = real(self.now().pt)
 
-    override push_font_size(*self, pt: real) = self.sized.push(self.sizing_of(f32(pt)))
+    override push_font_size(*self, pt: real) = self.sized.push(self.sizing_of(f32(pt), font_style()))
 
     override pop_font_size(*self)
         self.sized.pop()
+        ()
+
+    override font_style(*self) -> FontStyle = style_in(self.styles)
+
+    override push_font_style(*self, s: FontStyle) = self.styles.push(s)
+
+    override pop_font_style(*self)
+        self.styles.pop()
         ()
 
     // **Measured through the same face the text is drawn with**, which is the whole reason `measure`
     // takes a canvas: a view that measured itself would be guessing, and a list laid out against a
     // guess puts every row in the wrong place.
     //
-    // **The run is remembered per size**, in the `Sizing` it was measured at, which is what keeps a
-    // word measured for a heading from answering for the same word in body text.
+    // **The run is remembered per size and style**, in the `Sizing` it was measured at, which is what
+    // keeps a word measured for a heading, or in bold, from answering for the same word in body text.
     text_size(*self, s: string) -> Size
         val at = self.now()
 
         at.widths.get(s) match
             Some(w) -> Size(w, at.line_h)
             None ->
-                self.vg.set_font(self.face, at.pt)
-
-                val w = int(self.vg.text_extents(s).advance)
+                val w = int(self.cuts.advance(self.vg, at.style, s, at.pt))
 
                 at.widths.put(s, w)
 
@@ -566,7 +583,7 @@ impl Canvas for PlutoCanvas
 
         self.raised.push(Overlay(v, at, self.look,
                                  if on.len == 0 then None else Some(on[on.len - 1]),
-                                 self.font_size(), self.xforms.now()))
+                                 self.font_size(), self.xforms.now(), self.font_style()))
     end raise_above
 
     take_overlays(*self) -> Buf[Overlay]
@@ -609,14 +626,18 @@ impl Pointing for PlutoCanvas
 //
 // `size` is the base: what a run is drawn at when nothing in the tree has said otherwise, and what
 // a named text style is a multiple of.
-pluto_canvas(vg: &plutovg.Canvas, face: &plutovg.Font, size: f32) -> PlutoCanvas
+//
+// `bold`, `italic` and `bold_italic` are the same family's other faces, for `.bold()` and `.italic()`.
+// One that is not given is made from those that are; see `Cuts`.
+pluto_canvas(vg: &plutovg.Canvas, face: &plutovg.Font, size: f32, bold: Option[&plutovg.Font] = None,
+             italic: Option[&plutovg.Font] = None, bold_italic: Option[&plutovg.Font] = None) -> PlutoCanvas
     var sizings: Buf[&Sizing] = buf()
 
-    sizings.push(sizing(face, size))
+    sizings.push(sizing(face, size, font_style()))
 
-    PlutoCanvas(vg, face, sizings, buf(), -1, -1, false, hits(), clips(), grabbing(), buf(),
-                phases(), buf(), dark(), buf(), keyboard(), chord(), covers(), shaping(), transforms(),
-                tips())
+    PlutoCanvas(vg, face, cuts(face, bold, italic, bold_italic), buf(), sizings, buf(), -1, -1, false,
+                hits(), clips(), grabbing(), buf(), phases(), buf(), dark(), buf(), keyboard(), chord(),
+                covers(), shaping(), transforms(), tips())
 end pluto_canvas
 
 // One size of the face: where a run's baseline sits below the top of its line, how tall a line is,
@@ -630,18 +651,22 @@ end pluto_canvas
 // without this cache reports the shaper's cost as the toolkit's, which is exactly the mistake the
 // SDL backend it replaces had a comment warning about.
 //
-// **The cache lives here rather than on the canvas so that it is keyed on the size as well as the
-// string**: one word at two sizes is two widths.
+// **The cache lives here rather than on the canvas so that it is keyed on the size and the style as
+// well as the string**: one word at two sizes, or regular and bold, is two widths.
+//
+// **The metrics are the regular face's whatever the style**, so a bold word sits on the baseline of the
+// line it is in and does not make the line taller.
 struct Sizing
     pt: f32
+    style: FontStyle
     ascent: int
     line_h: int
     widths: Map[string, int]
 
-private sizing(face: &plutovg.Font, pt: f32) -> &Sizing
+private sizing(face: &plutovg.Font, pt: f32, style: FontStyle) -> &Sizing
     val m = face.metrics(pt)
 
-    Sizing(pt, int(m.ascent), line_height(m), map())
+    Sizing(pt, style, int(m.ascent), line_height(m), map())
 
 // ## The arithmetic, lifted out so it can be tested without a font
 //

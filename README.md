@@ -267,9 +267,36 @@ theme's (`push_font_size`/`pop_font_size`, `font_size()`, `base_font_size()`), e
 defaulted, so a backend that ignores it draws everything at one size and still compiles.
 `PlutoCanvas` reads the face's metrics once per size and remembers each run's width per size.
 
-**There is no weight.** A canvas draws with one face, and a heading made bold by smearing it would be
-a fake; a size is something every backend can honestly do. A size is a `real`, so it is written
-`64.0` — an integer literal is not one.
+A size is a `real`, so it is written `64.0` — an integer literal is not one.
+
+### Bold and italic
+
+```
+text("Unsaved").bold()
+text("see the manual").italic()
+paragraph(warning).bold().italic()           // both, in either order
+```
+
+A subtree again, in both passes, and carried by an overlay as the size is. On the canvas it is one
+more stack — `push_font_style(font_style(bold = true))`, `pop_font_style()`, `font_style()` — read by
+`text`, `text_size`, `text_at` and `text_x` alike, and defaulted, so a backend without it draws
+everything regular.
+
+**The program supplies the faces**: `pluto_canvas(vg, face, size, bold = …, italic = …,
+bold_italic = …)`, each an optional PlutoVG font. `syslui-sdl` finds them beside the font it opens.
+
+- **A style with no face is made from the nearest one there is**: its outlines are thickened by a
+  twenty-fourth of the size, or leaned by twelve degrees. It is not what a type designer would have
+  drawn, and it is what a browser does, because a word marked bold that looks like every other word
+  says nothing.
+- **A style never changes a line's height or its baseline**, which are the regular face's throughout.
+- **A made style has exactly the advances of the face it was made from**, so a monospaced run stays on
+  its grid. A bold face has its own: the same ones in a family like Menlo or DejaVu Sans Mono, and
+  wider in most proportional ones. A caller that needs a grid of an arbitrary pair of files measures
+  both.
+- **A character the bold face lacks is taken from the regular one and thickened to match**, by itself;
+  the rest of the run keeps the bold face. One that the regular face lacks too is its
+  missing-character box.
 
 ## Positioning: the grid
 

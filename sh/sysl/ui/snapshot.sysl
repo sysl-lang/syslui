@@ -646,6 +646,12 @@ impl Canvas for Survey
 
     override pop_font_size(*self) = self.inner.pop_font_size()
 
+    override font_style(*self) -> FontStyle = self.inner.font_style()
+
+    override push_font_style(*self, s: FontStyle) = self.inner.push_font_style(s)
+
+    override pop_font_style(*self) = self.inner.pop_font_style()
+
     // No colour changes where anything lands, and a real canvas's ink stack is its own.
     ink(*self, color: u32) = ()
 
@@ -682,7 +688,7 @@ impl Canvas for Survey
     // does not because this canvas has none.
     raise_above(*self, v: &View, at: Rect) =
         self.raised.push(Overlay(Raised(v), at, self.inner.theme(), None, self.inner.font_size(),
-                                 self.xforms.now()))
+                                 self.xforms.now(), self.inner.font_style()))
 
     take_overlays(*self) -> Buf[Overlay]
         val out = self.raised

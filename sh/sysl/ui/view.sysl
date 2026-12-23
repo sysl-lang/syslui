@@ -159,6 +159,14 @@ trait View
     // every heading under it. `theme.sysl` has the four and what they are for.
     text_style(&self, style: TextStyle) -> &View = Styled(self, style)
 
+    // Draw and measure the text inside this view bold, or slanted.
+    //
+    // **A subtree, and each adds to what is in force**, so `.bold().italic()` is both in either order.
+    // The line keeps its height and its baseline; only how wide a run comes out may change.
+    bold(&self) -> &View = Emphasized(self, FontStyle(true, false))
+
+    italic(&self) -> &View = Emphasized(self, FontStyle(false, true))
+
     // Ask for a fixed size regardless of what this view would have measured to.
     frame(&self, w: int, h: int) -> &View = Frame(self, w, h)
 

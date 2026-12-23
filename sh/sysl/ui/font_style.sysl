@@ -1,0 +1,53 @@
+module sh.sysl.ui
+
+import sysl.buf.Buf
+
+// Which cut of a typeface a run is drawn in: its weight and its slant.
+//
+// **Two answers rather than a list of four**, because they arrive separately: `.bold()` around a
+// `.italic()` is both, and a terminal's cell carries one bit for each.
+struct FontStyle derives Eq
+    bold: bool
+    italic: bool
+
+    // Where this style sits among the four, regular first.
+    private[ui] index(self) -> usize = (if self.bold then 1usize else 0usize) + (if self.italic then 2usize else 0usize)
+end FontStyle
+
+// The style named, and the regular one when nothing is.
+font_style(bold: bool = false, italic: bool = false) -> FontStyle = FontStyle(bold, italic)
+
+// The style a stack of them leaves in force.
+private[ui] style_in(cuts: Buf[FontStyle]) -> FontStyle
+    val v = cuts.view()
+
+    if v.len == 0 then font_style() else v[v.len - 1]
+
+// The text of a subtree made bold, slanted or both, pushed around the child in both passes.
+//
+// **It adds to what is in force rather than replacing it**, so the two nest in either order. A bold
+// run is wider than a regular one in most faces, which is why measuring sees it too.
+private[ui] struct Emphasized
+    child: &View
+    add: FontStyle
+
+    private style(self, c: *Canvas) -> FontStyle
+        val now = c.font_style()
+
+        FontStyle(now.bold || self.add.bold, now.italic || self.add.italic)
+end Emphasized
+
+impl View for Emphasized
+    measure(&self, c: *Canvas, avail: Size) -> Size
+        c.push_font_style(self.style(c))
+
+        val s = self.child.measure(c, avail)
+
+        c.pop_font_style()
+        s
+    end measure
+
+    paint(&self, c: *Canvas, r: Rect)
+        c.push_font_style(self.style(c))
+        self.child.paint(c, r)
+        c.pop_font_style()

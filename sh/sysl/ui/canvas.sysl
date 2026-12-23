@@ -130,6 +130,24 @@ trait Canvas
 
     pop_font_size(*self) = ()
 
+    // Which cut of the face text is in — bold, italic, both or neither — and the two that change it
+    // for a subtree.
+    //
+    // **A stack beside the size's, and read by the same four members**: `text`, `text_size`,
+    // `text_at` and `text_x` all go by the style in force. The style pushed is the whole of it, so a
+    // caller adding a weight to whatever is there reads `font_style` first, as `.bold()` does.
+    //
+    // **A style may change how wide a run is and never how tall it is or where its baseline sits**,
+    // so a bold word does not move the line it is in.
+    //
+    // A canvas that implements none of the three draws every run regular, which is the picture a tree
+    // drew before there were styles.
+    font_style(*self) -> FontStyle = FontStyle(false, false)
+
+    push_font_style(*self, s: FontStyle) = ()
+
+    pop_font_style(*self) = ()
+
     // Override the colour text is drawn in, until the matching `unink`.
     //
     // **What text is drawn in when nothing has said otherwise is the THEME's `ink`**, and that is
@@ -523,7 +541,7 @@ trait Canvas
     @keeps(v)
     raise_above(*self, v: &View, at: Rect)
 
-    // **The theme, the text colour and the text size in force are captured with it**, so an overlay
+    // **The theme and the text's colour, size and style in force are captured with it**, so an overlay
     // paints as though it were still where it was raised rather than in whatever the root was drawn
     // in. The clip is the one thing deliberately left behind, which is the whole point of raising.
     //
@@ -588,6 +606,10 @@ struct Recorder
     // what lets a test lay a big heading out and see the row around it make room.
     size: real
     sizes: Buf[real]
+
+    // The font styles pushed, innermost last. Empty means regular. **Every style has the one advance**,
+    // as a monospaced family's faces do.
+    cuts: Buf[FontStyle]
 
     // Where the pointer is and whether it is held down, which is what `hovered` and `pressed`
     // answer from.
@@ -766,13 +788,16 @@ impl Canvas for Recorder
                       (if dash == 0 then "" else s" d${dash}"))
 
     // **The size is written only when it is not the base**, the way a radius is: a recording of a
-    // tree that never asked for a size reads exactly as it did before there were sizes.
+    // tree that never asked for a size reads exactly as it did before there were sizes. A style is
+    // written the same way, after it.
     text(*self, r: Rect, t: string)
         val pt = self.font_size()
+        val cut = self.font_style()
         val at = self.placed(r)
 
         self.ops.push(s"text ${at.x},${at.y} ${at.w}x${at.h} '${t}'" +
-                      (if pt == self.size then "" else s" @${pt}"))
+                      (if pt == self.size then "" else s" @${pt}") +
+                      (if cut.bold then " bold" else "") + (if cut.italic then " italic" else ""))
 
     // **The clip is kept where it lands**, so the stack and every point and rectangle compared with
     // it are in one set of coordinates however the pushes and clips interleave.
@@ -827,6 +852,14 @@ impl Canvas for Recorder
 
     override pop_font_size(*self)
         self.sizes.pop()
+        ()
+
+    override font_style(*self) -> FontStyle = style_in(self.cuts)
+
+    override push_font_style(*self, s: FontStyle) = self.cuts.push(s)
+
+    override pop_font_style(*self)
+        self.cuts.pop()
         ()
 
     ink(*self, color: u32)
@@ -1006,7 +1039,7 @@ impl Canvas for Recorder
     raise_above(*self, v: &View, at: Rect)
         self.ops.push(s"raise ${at.x},${at.y} ${at.w}x${at.h}")
         self.raised.push(Overlay(v, at, self.look, override_ink(self.tints), self.font_size(),
-                                 self.xforms.now()))
+                                 self.xforms.now(), self.font_style()))
 
     take_overlays(*self) -> Buf[Overlay]
         val out = self.raised
@@ -1018,7 +1051,7 @@ impl Canvas for Recorder
 // The default font is eight by sixteen at a size of sixteen, which is what every measurement in the
 // package's own tests is written in terms of.
 recorder(char_w: int = 8, line_h: int = 16, size: real = 16.0) -> Recorder =
-    Recorder(buf(), hits(), char_w, line_h, size, buf(), -1, -1, false, dark(), buf(), clips(),
+    Recorder(buf(), hits(), char_w, line_h, size, buf(), buf(), -1, -1, false, dark(), buf(), clips(),
              grabbing(), buf(), buf(), phases(), keyboard(), chord(), covers(), shaping(), transforms(),
              tips())
 

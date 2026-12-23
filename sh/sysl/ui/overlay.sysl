@@ -62,6 +62,9 @@ struct Overlay
     // The transform in force where this was raised, so a menu opened from inside a scaled drawing is
     // painted at that scale and where its anchor was drawn rather than at one to one.
     place: Transform
+
+    // The font style in force where this was raised, captured as the size is.
+    style: FontStyle
 end Overlay
 
 // One overlay as input sees it: where it was, and the view that can say whether it is still up.
@@ -218,6 +221,7 @@ render(v: &View, c: *Canvas, at: Rect)
             if moved then c.push_transform(place.scale, place.dx, place.dy)
             c.push_theme(p[i].look)
             c.push_font_size(p[i].size)
+            c.push_font_style(p[i].style)
 
             p[i].tint match
                 Some(colour) ->
@@ -226,6 +230,7 @@ render(v: &View, c: *Canvas, at: Rect)
                     c.unink()
                 None -> p[i].view.paint(c, p[i].at)
 
+            c.pop_font_style()
             c.pop_font_size()
             c.pop_theme()
 

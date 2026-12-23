@@ -1,0 +1,540 @@
+module sh.sysl.ui
+@tests
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.plutovg
+
+// ## Bold and italic: what the tree asks for
+
+private assert_paints(v: &View, avail: Size, at: Rect, want: string)
+    var c = recorder()
+
+    v.measure(&c, avail)
+    v.paint(&c, at)
+    assert_eq(c.dump(), want)
+
+@test
+private bold_and_italic_are_written_after_the_run()
+    assert_paints(text("a").bold(), Size(50, 16), Rect(0, 0, 50, 16), "text 0,0 50x16 'a' bold\n")
+    assert_paints(text("a").italic(), Size(50, 16), Rect(0, 0, 50, 16), "text 0,0 50x16 'a' italic\n")
+    assert_paints(text("a").font_size(32.0).bold(), Size(50, 32), Rect(0, 0, 50, 32),
+                  "text 0,0 50x32 'a' @32 bold\n")
+    assert_paints(text("a"), Size(50, 16), Rect(0, 0, 50, 16), "text 0,0 50x16 'a'\n")
+
+@test
+private the_two_add_up_in_either_order()
+    val want = "text 0,0 50x16 'a' bold italic\n"
+
+    assert_paints(text("a").bold().italic(), Size(50, 16), Rect(0, 0, 50, 16), want)
+    assert_paints(text("a").italic().bold(), Size(50, 16), Rect(0, 0, 50, 16), want)
+    assert_paints(text("a").bold().bold(), Size(50, 16), Rect(0, 0, 50, 16), "text 0,0 50x16 'a' bold\n")
+
+@test
+private a_style_ends_with_its_subtree()
+    var c = recorder()
+
+    column([text("a").bold(), text("b"), text("c").italic()]).paint(&c, Rect(0, 0, 200, 200))
+    assert(c.dump().contains("'a' bold\n"), c.dump())
+    assert(c.dump().contains("'b'\n"), c.dump())
+    assert(c.dump().contains("'c' italic\n"), c.dump())
+    assert(c.font_style() == font_style(), "and none is left in force")
+end a_style_ends_with_its_subtree
+
+// What `push_font_style` pushes is the whole of the style, so a regular run inside a bold one is
+// `font_style()` pushed.
+@test
+private a_pushed_style_replaces_the_one_in_force()
+    var c = recorder()
+
+    c.push_font_style(font_style(bold = true))
+    c.push_font_style(font_style())
+    c.text(Rect(0, 0, 8, 16), "r")
+    c.pop_font_style()
+    c.text(Rect(0, 0, 8, 16), "b")
+    c.pop_font_style()
+    c.pop_font_style()
+    c.text(Rect(0, 0, 8, 16), "e")
+    assert_eq(c.dump(), "text 0,0 8x16 'r'\ntext 0,0 8x16 'b' bold\ntext 0,0 8x16 'e'\n")
+end a_pushed_style_replaces_the_one_in_force
+
+@test
+private an_overlay_keeps_the_style_it_was_raised_in()
+    val open = signal(true)
+    var c = recorder()
+
+    render(text("menu").popover(open, text("one")).bold(), &c, Rect(0, 0, 200, 200))
+    assert(c.dump().contains("'one' bold"), c.dump())
+    assert(c.font_style() == font_style(), "and it is popped after")
+
+    var plain = recorder()
+
+    render(text("menu").popover(open, text("one")), &plain, Rect(0, 0, 200, 200))
+    assert(!plain.dump().contains("bold"), plain.dump())
+end an_overlay_keeps_the_style_it_was_raised_in
+
+// The canvas that implements only what it must: a style costs nothing and shows nothing.
+@test
+private a_canvas_without_styles_is_always_regular()
+    var c = blind()
+
+    c.push_font_style(font_style(bold = true, italic = true))
+    assert(c.font_style() == font_style())
+    c.pop_font_style()
+    text("a").bold().italic().paint(&c, Rect(0, 0, 10, 10))
+
+// ## What the real backend draws
+
+private face_of(paths: []const string, index: int = 0) -> &plutovg.Font
+    for p in paths
+        plutovg.font(p, index) match
+            Some(f) -> return f
+            None -> ()
+
+    panic("a face to draw with")
+end face_of
+
+private sans() -> &plutovg.Font =
+    face_of(["/System/Library/Fonts/Supplemental/Arial.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"])
+
+private sans_bold() -> &plutovg.Font =
+    face_of(["/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"])
+
+private sans_italic() -> &plutovg.Font =
+    face_of(["/System/Library/Fonts/Supplemental/Arial Italic.ttf",
+             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf"])
+
+private const W: int = 160
+private const H: int = 40
+
+// A surface, and a canvas over it with whichever faces are given.
+private struct Page
+    s: &plutovg.Surface
+    c: PlutoCanvas
+
+private page(bold: Option[&plutovg.Font] = None, italic: Option[&plutovg.Font] = None,
+             face: Option[&plutovg.Font] = None, scale: f32 = 1.0) -> Page
+    val s = plutovg.surface(W, H).unwrap()
+    val vg = plutovg.canvas(s).unwrap()
+
+    vg.scale(scale, scale)
+
+    Page(s, pluto_canvas(vg, face.unwrap_or(sans()), 20.0, bold, italic))
+end page
+
+private put(p: *Page, t: string, style: FontStyle, r: Rect = Rect(10, 5, 140, 30))
+    p.c.push_font_style(style)
+    p.c.text(r, t)
+    p.c.pop_font_style()
+
+private alpha(s: &plutovg.Surface, x: int, y: int) -> int = int(s.data()[usize(y * s.stride() + x * 4 + 3)])
+
+private ink_of(s: &plutovg.Surface) -> int
+    var n = 0
+
+    for y in 0..<H
+        for x in 0..<W do n += alpha(s, x, y)
+
+    n
+end ink_of
+
+// Where the ink of rows `from` up to `to` is centred, times a hundred.
+private middle(s: &plutovg.Surface, from: int, to: int) -> int
+    var n = 0
+    var sum = 0
+
+    for y in from..<to
+        for x in 0..<W
+            n += alpha(s, x, y)
+            sum += alpha(s, x, y) * x
+
+    if n == 0 then 0 else sum / (n / 100 + 1)
+end middle
+
+private same(a: &plutovg.Surface, b: &plutovg.Surface) -> bool
+    val x = a.data()
+    val y = b.data()
+
+    if x.len != y.len then return false
+
+    for i in 0..<x.len
+        if x[i] != y[i] then return false
+
+    true
+end same
+
+// A run drawn with PlutoVG and nothing else, on the baseline a run of the sans at twenty has.
+private by_hand(face: &plutovg.Font, t: string) -> &plutovg.Surface
+    val s = plutovg.surface(W, H).unwrap()
+    val vg = plutovg.canvas(s).unwrap()
+    val ink = dark().ink
+
+    vg.begin()
+    vg.rect(10.0, 5.0, 140.0, 30.0)
+    vg.clip()
+    vg.rgb(fraction(ink, 16), fraction(ink, 8), fraction(ink, 0))
+    vg.set_font(face, 20.0)
+    vg.fill_text(t, 10.0, f32(5 + int(sans().metrics(20.0).ascent)))
+    s
+end by_hand
+
+@test
+private regular_text_is_the_face_and_nothing_else()
+    var p = page(Some(sans_bold()), Some(sans_italic()))
+
+    p.c.text(Rect(10, 5, 140, 30), "Plain text")
+    assert(ink_of(p.s) > 0, "something was drawn")
+    assert(same(p.s, by_hand(sans(), "Plain text")), "pixel for pixel")
+
+// Drawing in every style first leaves nothing behind on the canvas that regular text would show.
+@test
+private regular_text_is_the_same_after_every_style()
+    var p = page()
+
+    for style in [font_style(bold = true), font_style(italic = true), font_style(bold = true, italic = true)]
+        put(&p, "Styled", style)
+
+    p.s.clear(0.0, 0.0, 0.0, 0.0)
+    p.c.text(Rect(10, 5, 140, 30), "Plain text")
+    assert(same(p.s, by_hand(sans(), "Plain text")), "pixel for pixel")
+end regular_text_is_the_same_after_every_style
+
+@test
+private a_style_with_a_face_is_drawn_with_it()
+    var p = page(Some(sans_bold()), Some(sans_italic()))
+
+    put(&p, "Styled", font_style(bold = true))
+    assert(same(p.s, by_hand(sans_bold(), "Styled")), "the bold face, on the regular baseline")
+
+    var q = page(Some(sans_bold()), Some(sans_italic()))
+
+    put(&q, "Styled", font_style(italic = true))
+    assert(same(q.s, by_hand(sans_italic(), "Styled")), "the italic face")
+end a_style_with_a_face_is_drawn_with_it
+
+@test
+private a_missing_bold_is_made_heavier()
+    var p = page()
+    var q = page()
+
+    put(&p, "Hill", font_style())
+    put(&q, "Hill", font_style(bold = true))
+    assert(ink_of(q.s) * 10 > ink_of(p.s) * 12, s"${ink_of(p.s)} against ${ink_of(q.s)}")
+end a_missing_bold_is_made_heavier
+
+// The top of an upright stroke moves right and its foot moves left.
+@test
+private a_missing_italic_leans()
+    var p = page()
+    var q = page()
+
+    put(&p, "l", font_style())
+    put(&q, "l", font_style(italic = true))
+
+    // The baseline is at 23 and the top of the letter near 9.
+    assert(middle(q.s, 9, 12) > middle(p.s, 9, 12) + 50, "the top goes right")
+    assert(middle(q.s, 20, 23) < middle(p.s, 20, 23) - 50, "the foot goes left")
+end a_missing_italic_leans
+
+// The lean goes under whatever scale the canvas is drawn at, about the same place in the run.
+@test
+private a_made_italic_leans_the_same_on_a_scaled_canvas()
+    var p = page(scale = 2.0)
+    var q = page(scale = 2.0)
+
+    put(&p, "l", font_style(), Rect(5, 0, 60, 20))
+    put(&q, "l", font_style(italic = true), Rect(5, 0, 60, 20))
+    assert(ink_of(p.s) > 0 && ink_of(q.s) > 0, "both are on the page")
+
+    // The baseline is at 36 and the top of the letter near 8, twice as far apart as at one to one.
+    assert(middle(q.s, 8, 12) > middle(p.s, 8, 12) + 120, "the top goes right, by twice as much")
+    assert(middle(q.s, 31, 35) < middle(p.s, 31, 35) - 120, "the foot goes left")
+end a_made_italic_leans_the_same_on_a_scaled_canvas
+
+@test
+private a_lean_turns_about_its_height()
+    val m = leaning([2.0f32, 0.0f32, 0.0f32, 2.0f32, 7.0f32, 9.0f32][..], 10.0)
+
+    // The point (3, 10) stays where it was, and (3, 0) goes right by the lean of ten, times the scale.
+    assert(m[0] * 3.0 + m[2] * 10.0 + m[4] == 13.0, "the point it turns about")
+    assert(m[1] * 3.0 + m[3] * 10.0 + m[5] == 29.0, "at the height it had")
+    assert(m[0] * 3.0 + m[4] > 17.2 && m[0] * 3.0 + m[4] < 17.3, "ten above it")
+end a_lean_turns_about_its_height
+
+// With one of the two faces, a bold italic is that face with the other half made.
+@test
+private a_bold_italic_starts_from_the_nearest_face()
+    val both = font_style(bold = true, italic = true)
+    var p = page(bold = Some(sans_bold()))
+    var q = page(italic = Some(sans_italic()))
+    val t = "WAVE and Hill"
+
+    p.c.push_font_style(font_style(bold = true))
+
+    val bold_w = p.c.text_size(t)
+
+    p.c.push_font_style(both)
+    assert(p.c.text_size(t) == bold_w, "leaning the bold face keeps its advances")
+
+    put(&p, "l", both)
+    put(&q, "l", both)
+    assert(middle(p.s, 9, 12) > middle(p.s, 20, 23) + 100, "the bold face leans")
+
+    var plain = page(italic = Some(sans_italic()))
+
+    put(&plain, "l", font_style(italic = true))
+    assert(ink_of(q.s) > ink_of(plain.s), "the italic face is thickened")
+end a_bold_italic_starts_from_the_nearest_face
+
+// A bold italic of its own is used as it is.
+@test
+private a_bold_italic_face_is_neither_leaned_nor_thickened()
+    val s = plutovg.surface(W, H).unwrap()
+    var c = pluto_canvas(plutovg.canvas(s).unwrap(), sans(), 20.0, bold_italic = Some(sans_italic()))
+
+    c.push_font_style(font_style(bold = true, italic = true))
+    c.text(Rect(10, 5, 140, 30), "Styled")
+    assert(same(s, by_hand(sans_italic(), "Styled")))
+end a_bold_italic_face_is_neither_leaned_nor_thickened
+
+// ## What the styles measure
+
+private all_styles() -> [4]FontStyle =
+    [font_style(), font_style(bold = true), font_style(italic = true), font_style(bold = true, italic = true)]
+
+// **The promise a monospaced grid stands on**: a made style advances exactly as the face it came from.
+@test
+private a_made_style_advances_as_the_regular_face_does()
+    var p = page()
+
+    for pt in [9.0, 13.0, 20.0, 37.5]
+        p.c.push_font_size(pt)
+
+        for t in ["", " ", "iiii", "WWWW", "The quick brown fox", "é—\u{FFFF}"]
+            val want = p.c.text_size(t)
+
+            for style in all_styles()
+                p.c.push_font_style(style)
+                assert(p.c.text_size(t) == want, s"'${t}' at ${pt}")
+                p.c.pop_font_style()
+
+        p.c.pop_font_size()
+end a_made_style_advances_as_the_regular_face_does
+
+// The widths are remembered, so each has to be asked for again after the others have been.
+@test
+private a_width_is_remembered_by_style_and_size()
+    var p = page(bold = Some(sans_bold()))
+    val t = "Hillside"
+    val plain = p.c.text_size(t)
+
+    p.c.push_font_style(font_style(bold = true))
+
+    val bold = p.c.text_size(t)
+
+    p.c.push_font_size(40.0)
+
+    val big = p.c.text_size(t)
+
+    p.c.pop_font_style()
+
+    val big_plain = p.c.text_size(t)
+
+    p.c.pop_font_size()
+    assert(bold.w > plain.w, s"the bold face is wider: ${plain.w} against ${bold.w}")
+    assert(big.w > big_plain.w && big_plain.w > bold.w, "and so it is at twice the size")
+    assert(p.c.text_size(t) == plain, "regular again")
+    p.c.push_font_style(font_style(bold = true))
+    assert(p.c.text_size(t) == bold, "bold again")
+    assert(p.c.text_x(t, t.len) == bold.w, "the caret goes by the style in force")
+end a_width_is_remembered_by_style_and_size
+
+@test
+private a_view_measures_in_the_style_it_is_drawn_in()
+    var p = page(bold = Some(sans_bold()))
+    val plain = text("Hillside").measure(&p.c, Size(500, 500))
+    val bold = text("Hillside").bold().measure(&p.c, Size(500, 500))
+
+    assert(bold.w > plain.w && bold.h == plain.h, s"${plain.w}x${plain.h} against ${bold.w}x${bold.h}")
+    assert(text("Hillside").measure(&p.c, Size(500, 500)) == plain, "and the style is popped")
+end a_view_measures_in_the_style_it_is_drawn_in
+
+// A face with other metrics altogether still makes a line of the same height.
+@test
+private a_line_is_as_tall_in_every_style()
+    val other = face_of(["/System/Library/Fonts/Menlo.ttc", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"])
+    var p = page(Some(other), Some(other))
+    val h = p.c.text_size("M").h
+
+    for style in all_styles()
+        p.c.push_font_style(style)
+        assert(p.c.text_size("M").h == h && p.c.text_size("").h == h, "the regular face's line")
+        p.c.pop_font_style()
+end a_line_is_as_tall_in_every_style
+
+// ## Characters the style's face lacks
+
+// A regular face with a character its bold does not have.
+private broad() -> &plutovg.Font =
+    face_of(["/System/Library/Fonts/Supplemental/Arial Unicode.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"])
+
+private narrow() -> &plutovg.Font =
+    face_of(["/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+             "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"])
+
+// A braille cell, which `broad` has and `narrow` does not.
+private const ONLY: string = "\u{283F}"
+
+@test
+private a_character_the_bold_lacks_comes_from_the_regular_made_bold()
+    val bold = font_style(bold = true)
+    var p = page(bold = Some(narrow()), face = Some(broad()))
+    var q = page(face = Some(broad()))
+
+    put(&p, ONLY, bold)
+    put(&q, ONLY, bold)
+    assert(ink_of(p.s) > 0, "something was drawn")
+    assert(same(p.s, q.s), "the regular face's, thickened")
+    p.c.push_font_style(bold)
+    q.c.push_font_style(bold)
+    assert(p.c.text_size(ONLY) == q.c.text_size(ONLY), "and measured as it is drawn")
+end a_character_the_bold_lacks_comes_from_the_regular_made_bold
+
+// What is around it keeps the bold face, and starts where the one before ended.
+@test
+private one_missing_character_does_not_change_the_rest_of_the_run()
+    val bold = font_style(bold = true)
+    var p = page(bold = Some(narrow()), face = Some(broad()))
+    var q = page(bold = Some(narrow()), face = Some(broad()))
+
+    p.c.push_font_style(bold)
+    q.c.push_font_style(bold)
+    p.c.text(Rect(10, 5, 140, 30), s"Hill${ONLY}Hill")
+    q.c.text(Rect(10, 5, 140, 30), "Hill")
+
+    val hill = q.c.text_size("Hill").w
+
+    for y in 0..<H
+        for x in 0..<10 + hill - 1 do assert_eq(alpha(p.s, x, y), alpha(q.s, x, y), s"${x},${y}")
+
+    val whole = p.c.text_size(s"Hill${ONLY}Hill").w
+    val parts = 2 * hill + p.c.text_size(ONLY).w
+
+    // Each measurement is cut down to a whole pixel, so the parts may be short of the whole.
+    assert(whole >= parts && whole <= parts + 3, s"${whole} against ${parts}")
+    assert(p.c.text_size(s"${ONLY}${ONLY}").w >= 2 * p.c.text_size(ONLY).w, "two in a row")
+end one_missing_character_does_not_change_the_rest_of_the_run
+
+// The borrowed character is leaned and thickened, and what follows it, in a face of its own, is not.
+@test
+private what_follows_a_made_character_is_drawn_as_it_should_be()
+    val s = plutovg.surface(W, H).unwrap()
+    var c = pluto_canvas(plutovg.canvas(s).unwrap(), broad(), 20.0, bold_italic = Some(narrow()))
+
+    c.push_font_style(font_style(bold = true, italic = true))
+    c.text(Rect(10, 0, 140, 40), s"${ONLY}Hill")
+
+    val w = plutovg.surface(W, H).unwrap()
+    val vg = plutovg.canvas(w).unwrap()
+    val ink = dark().ink
+
+    vg.set_font(broad(), 20.0)
+
+    val from = 10.0 + vg.text_extents(ONLY).advance
+
+    vg.rgb(fraction(ink, 16), fraction(ink, 8), fraction(ink, 0))
+    vg.set_font(narrow(), 20.0)
+    vg.fill_text("Hill", from, f32(int(broad().metrics(20.0).ascent)))
+    assert(ink_of(w) > 0, "something was drawn")
+
+    for y in 0..<H
+        for x in int(from) + 2..<W do assert_eq(alpha(s, x, y), alpha(w, x, y), s"${x},${y}")
+end what_follows_a_made_character_is_drawn_as_it_should_be
+
+// Nobody has it: the regular face's missing-character box, as regular text shows, and no crash.
+@test
+private a_character_no_face_has_still_takes_room()
+    var p = page(bold = Some(narrow()), face = Some(broad()))
+
+    p.c.push_font_style(font_style(bold = true))
+
+    val w = p.c.text_size("\u{FFFF}").w
+
+    p.c.pop_font_style()
+    assert_eq(w, p.c.text_size("\u{FFFF}").w)
+end a_character_no_face_has_still_takes_room
+
+// ## What a made style must not disturb
+
+// A made bold is a stroke, and a stroke goes by the canvas's dash, width and join.
+@test
+private a_made_bold_and_a_dashed_border_leave_each_other_alone()
+    val bold = font_style(bold = true)
+    var p = page()
+    var q = page()
+
+    put(&q, "Hill", bold)
+    p.c.stroke(Rect(0, 0, 100, 30), 0xFFFFFF, 1, 0, 3)
+    p.s.clear(0.0, 0.0, 0.0, 0.0)
+    put(&p, "Hill", bold)
+    assert(same(p.s, q.s), "a dash before it does not break the letters")
+
+    var a = page()
+    var b = page()
+
+    put(&a, "Hill", font_style(bold = true, italic = true))
+    a.s.clear(0.0, 0.0, 0.0, 0.0)
+    a.c.stroke(Rect(20, 5, 100, 30), 0xFFFFFF, 3, 6, 4)
+    b.c.stroke(Rect(20, 5, 100, 30), 0xFFFFFF, 3, 6, 4)
+    assert(same(a.s, b.s), "and the letters do not change a border after them")
+end a_made_bold_and_a_dashed_border_leave_each_other_alone
+
+@test
+private a_made_style_stays_inside_the_rectangle_it_was_given()
+    var p = page()
+
+    put(&p, "WWWWWWWW", font_style(bold = true, italic = true), Rect(20, 10, 50, 14))
+    assert(ink_of(p.s) > 0, "something was drawn")
+
+    for y in 0..<H
+        for x in 0..<W
+            if x < 20 || x >= 70 || y < 10 || y >= 24 then assert_eq(alpha(p.s, x, y), 0, s"${x},${y}")
+end a_made_style_stays_inside_the_rectangle_it_was_given
+
+// A snapshot measures through the canvas it is taken on, and leaves it as it found it.
+@test
+private a_snapshot_measures_in_the_style()
+    var p = page(bold = Some(sans_bold()))
+    val w = text("Hillside").bold().measure(&p.c, Size(500, 500)).w
+    val plain = text("Hillside").measure(&p.c, Size(500, 500)).w
+    val v = row([text("Hillside").bold().named("b"), text("after").named("a")])
+    val snap = snapshot(v, &p.c, Rect(0, 0, 400, 40))
+
+    assert(w > plain, "the styles can be told apart")
+    assert_eq(snap.find("a").unwrap().rect.x, w, "what follows starts after the bold width")
+    assert(p.c.font_style() == font_style(), "nothing is left in force")
+end a_snapshot_measures_in_the_style
+
+// ## A monospaced family
+
+// Menlo and DejaVu Sans Mono hold every style to one advance, which is what makes a terminal's grid
+// possible, and nothing between the face and the measurement may lose that.
+@test
+private a_monospaced_family_keeps_one_advance()
+    val mac = "/System/Library/Fonts/Menlo.ttc"
+    val dir = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono"
+    val vg = plutovg.canvas(plutovg.surface(8, 8).unwrap()).unwrap()
+    var c = if plutovg.font(mac).is_some() then
+                pluto_canvas(vg, face_of([mac]), 13.0, plutovg.font(mac, 1), plutovg.font(mac, 2),
+                             plutovg.font(mac, 3))
+            else
+                pluto_canvas(vg, face_of([dir + ".ttf"]), 13.0, plutovg.font(dir + "-Bold.ttf"),
+                             plutovg.font(dir + "-Oblique.ttf"), plutovg.font(dir + "-BoldOblique.ttf"))
+    val t = "MMMMMMMMiiiiiiii{}[]0123 "
+    val want = c.text_size(t)
+
+    for style in all_styles()
+        c.push_font_style(style)
+        assert(c.text_size(t) == want, "one grid")
+        c.pop_font_style()
+end a_monospaced_family_keeps_one_advance
