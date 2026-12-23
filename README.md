@@ -597,6 +597,16 @@ inserts and scrolls to the caret.)
   drawn in. Every style of a monospaced family, and every one the canvas makes itself, stays on the
   grid. A bold face given with wider letters is measured: the run takes the room its letters take, and
   the caret, the selection and a click go by where they are.
+- **The grid is the face's true advance** (since 0.2.13), which is seldom a whole number of points:
+  Menlo's at 13 is 7.83. A column is placed at its number times that, so the caret, the selection and a
+  click are on their letter at column 200 as at column 2, and no run is cut to its cells. Give the
+  editor a monospaced face; in any other the letters drift from the caret.
+
+A view with a grid of its own has the same three members of `Canvas` to do it with, **all with default
+bodies, so no backend has to implement them**: `text_advance(s)` is how far a run advances, unrounded,
+where `text_size` answers whole points; `text_run(x, y, t)` draws from an `x` between two points, cut by
+nothing but the clips in force; and `fill_between(x0, x1, y, h, color)` fills with each side on the
+nearest device pixel. The defaults round to the nearest point.
 
 ## Spacing
 
