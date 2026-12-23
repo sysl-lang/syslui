@@ -236,6 +236,10 @@ struct Editor
             Some(k) -> return self.press_on(k, mac)
             None -> ()
 
+        chord_of(p, mac) match
+            Some(chord) -> return self.shortcut(chord)
+            None -> ()
+
         // **The arrows ask for ⌘ itself rather than the shortcut key**, because off a Mac the shortcut
         // key is Ctrl, and Ctrl with an arrow is a move by words there.
         if p.cmd
@@ -250,7 +254,6 @@ struct Editor
 
         if p.command
             val o = p.key match
-                Key.Typed(t) -> self.shortcut(t.to_lower(), p.shift)
                 Key.Home -> self.moved(() -> d.go(0, 0, p.shift))
                 Key.End -> self.moved(() -> d.go(LINE_END, LINE_END, p.shift))
                 _ -> Outcome.Ignored
@@ -287,23 +290,22 @@ struct Editor
         f()
         Outcome.Handled
 
-    private shortcut(*self, t: string, shift: bool) -> Outcome
+    private shortcut(*self, chord: Chord) -> Outcome
         val d = self.doc
 
-        if t == "a" then return self.moved(() -> d.select_all())
-        if t == "z" then return self.moved(() -> if shift then d.redo() else d.undo())
-        if t == "v" then return Outcome.Paste
+        chord match
+            Chord.SelectAll -> self.moved(() -> d.select_all())
+            Chord.Undo -> self.moved(() -> d.undo())
+            Chord.Redo -> self.moved(() -> d.redo())
+            Chord.Paste -> Outcome.Paste
+            Chord.Copy | Chord.Cut ->
+                val s = d.selected()
 
-        if t == "c" || t == "x"
-            val s = d.selected()
+                if s.len == 0 then return Outcome.Handled
+                if chord == Chord.Copy then return Outcome.Copy(s)
 
-            if s.len == 0 then return Outcome.Handled
-            if t == "c" then return Outcome.Copy(s)
-
-            d.insert("")
-            return Outcome.Cut(s)
-
-        Outcome.Ignored
+                d.insert("")
+                Outcome.Cut(s)
     end shortcut
 
     // ## Highlighting

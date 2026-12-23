@@ -1,0 +1,171 @@
+module sh.sysl.ui
+
+import sysl.buf.{Buf, buf}
+
+// What a field remembers between two frames: how far it is scrolled, where its caret was, what a
+// double-click took hold of, and what undo can put back.
+//
+// **The canvas keeps it by the field's id**, as it keeps the focus, so the tree stays stateless and a
+// field that is not painted for a while finds its edits where it left them. The text is still the
+// application's: everything here is checked against it before it is used, so a text replaced from
+// underneath is a field with nothing to undo rather than one that undoes into the wrong text.
+
+// What an edit was, which decides whether the next one is part of it.
+private[ui] enum Doing derives Eq
+    Typing
+    Erasing
+    Other
+end Doing
+
+// One edit: at `at`, `gone` went and `came` came, with `before` selected when it began.
+private struct Past
+    at: usize
+    gone: string
+    came: string
+    before: Selection
+end Past
+
+struct Writing
+    id: int
+
+    // The caret and selection as last painted, for an area that is given the keyboard again.
+    private[ui] sel: Selection = nothing_selected()
+
+    // Whether the field has been painted since it was given the keyboard, or somebody has said since
+    // where its caret goes.
+    private[ui] here: bool = false
+
+    // How many points the text is scrolled sideways, and which line is at the top.
+    private[ui] left: int = 0
+    private[ui] top: usize = 0
+
+    // How far across a move up or down aims for, kept over lines too short for it.
+    private[ui] goal: Option[int] = None
+
+    // What a drag extends by -- 1 a character, 2 a word, 3 a line -- and what the press took first.
+    private[ui] unit: int = 1
+    private[ui] grip: Selection = nothing_selected()
+
+    // The text the edits below lead to. Any other text has none of them.
+    private text: string = ""
+    private past: Buf[Past] = buf()
+    private future: Buf[Past] = buf()
+    private doing: Doing = Doing.Other
+
+    // `was` became `now`. **Typing runs together until a new word begins, and so does erasing**, as long
+    // as nothing came between: a caret moved is the end of a run.
+    private[ui] did(*self, was: Edited, now: Edited, how: Doing)
+        if was.text == now.text
+            if was.sel != now.sel then self.doing = Doing.Other
+            return
+
+        if self.text != was.text
+            self.past.clear()
+            self.doing = Doing.Other
+
+        self.future.clear()
+        self.text = now.text
+
+        val made = past_of(was, now)
+        val n = self.past.len()
+        val joined = if how == self.doing && n > 0 then join(self.past[n - 1], made, how) else None
+
+        self.doing = how
+        joined match
+            Some(j) -> self.past[n - 1] = j
+            None ->
+                self.past.push(made)
+                if self.past.len() > usize(UNDO_DEPTH) then self.past.remove(0)
+    end did
+
+    // The last edit taken back, with what was selected before it.
+    private[ui] undo(*self, now: Edited) -> Edited
+        self.doing = Doing.Other
+
+        if self.text != now.text then return now
+
+        self.past.pop() match
+            Some(p) ->
+                self.future.push(p)
+                self.text = replace(now.text, Selection(p.at, p.at + p.came.len), p.gone).text
+                Edited(self.text, p.before)
+            None -> now
+    end undo
+
+    // And put back again, with the caret after it.
+    private[ui] redo(*self, now: Edited) -> Edited
+        self.doing = Doing.Other
+
+        if self.text != now.text then return now
+
+        self.future.pop() match
+            Some(p) ->
+                val out = replace(now.text, Selection(p.at, p.at + p.gone.len), p.came)
+
+                self.past.push(p)
+                self.text = out.text
+                out
+            None -> now
+    end redo
+end Writing
+
+// The difference between two texts, `now` being `was` with one run replaced and the caret left after
+// what replaced it, which is how every edit in `edit.sysl` leaves it.
+//
+// **What follows the caret is what was there before**, so it says where the run ended, and the run began
+// where the two texts first differ.
+private past_of(was: Edited, now: Edited) -> Past
+    val a = was.text.bytes
+    val b = now.text.bytes
+    val stop = now.sel.head
+    val hi = a.len + stop - b.len
+    val most = if hi < stop then hi else stop
+    var lo = 0usize
+
+    while lo < most && a[lo] == b[lo]
+        lo += 1
+
+    // Two characters can share their first bytes, and an edit is never half of one.
+    while lo > 0 && ((lo < a.len && !starts_char(a, lo)) || (lo < b.len && !starts_char(b, lo)))
+        lo -= 1
+
+    Past(lo, was.text[lo..<hi], now.text[lo..<stop], was.sel)
+end past_of
+
+// `last` and `next` as one edit, or `None` when they are two.
+private join(last: Past, next: Past, how: Doing) -> Option[Past]
+    how match
+        Doing.Typing ->
+            if next.gone != "" || next.at != last.at + last.came.len then None
+            elif ends_blank(last.came) && !ends_blank(next.came) then None
+            else Some(Past(last.at, last.gone, last.came + next.came, last.before))
+        Doing.Erasing ->
+            if last.came != "" || next.came != "" then None
+            elif next.at + next.gone.len == last.at
+                Some(Past(next.at, next.gone + last.gone, "", last.before))
+            elif next.at == last.at then Some(Past(last.at, last.gone + next.gone, "", last.before))
+            else None
+        Doing.Other -> None
+end join
+
+private ends_blank(s: string) -> bool
+    if s.len == 0 then return false
+
+    val b = s.bytes[s.len - 1]
+
+    b == u8(' ') || b == u8('\t') || b == u8('\n')
+end ends_blank
+
+// Clipboard text as a field takes it: every line break is one `"\n"` in an area, and a space in a field,
+// which holds one line. **The break that ends the text is dropped in a field**, so a line copied whole
+// arrives without a space after it.
+private[ui] pasted(s: string, multiline: bool) -> string
+    val t = s.replace_all("\r\n", "\n").replace_all("\r", "\n")
+
+    if multiline then return t
+
+    val n = t.len
+    val whole = if n > 0 && t.bytes[n - 1] == u8('\n') then t[0..<n - 1] else t
+
+    whole.replace_all("\n", " ")
+end pasted

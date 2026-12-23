@@ -411,6 +411,15 @@ trait Canvas
     killed(*self) -> Killed = Killed()
     kill(*self, k: Killed) = ()
 
+    // The text on the clipboard, `""` for none, and how to put some there. The default is a canvas with
+    // no clipboard, on which a copy goes nowhere.
+    clipboard(*self) -> string = ""
+    set_clipboard(*self, s: string) = ()
+
+    // What the field `id` remembers from one frame to the next, or `None` for one that has never had the
+    // keyboard. The default is a canvas that remembers nothing, on which there is nothing to undo.
+    writing(*self, id: int) -> Option[&Writing] = None
+
     // Forget the keys this frame delivered, and the wheel nobody took. **`render` calls it, and
     // nothing else should**: a key belongs to exactly one frame, and where a frame ends is the one
     // thing a canvas cannot see.
@@ -1039,6 +1048,12 @@ impl Canvas for Recorder
     override killed(*self) -> Killed = self.board.kill
 
     override kill(*self, k: Killed) = self.board.kill = k
+
+    override clipboard(*self) -> string = self.board.clipboard()
+
+    override set_clipboard(*self, s: string) = self.board.set_clipboard(s)
+
+    override writing(*self, id: int) -> Option[&Writing] = self.board.writing(id)
 
     override keys_done(*self)
         self.board.reset()

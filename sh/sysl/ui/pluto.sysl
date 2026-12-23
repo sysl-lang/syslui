@@ -429,6 +429,12 @@ impl Canvas for PlutoCanvas
 
     override kill(*self, k: Killed) = self.board.kill = k
 
+    override clipboard(*self) -> string = self.board.clipboard()
+
+    override set_clipboard(*self, s: string) = self.board.set_clipboard(s)
+
+    override writing(*self, id: int) -> Option[&Writing] = self.board.writing(id)
+
     override keys_done(*self)
         self.board.reset()
         self.hold.settle()

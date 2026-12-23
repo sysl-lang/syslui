@@ -17,11 +17,13 @@ import sysl.buf.{Buf, buf}
 // selection paint, the caret, the scrolling, the focus ring -- is the same code. Two views would be
 // two copies of the half that is fiddly.
 //
-// **Both scroll to keep the caret in view and neither remembers how far**, which is the stateless
-// rule applied to one more thing: the offset is computed from where the caret is, every frame, so
-// there is nothing to get out of step with the text and nothing to reset when the text is replaced
-// from underneath. The cost is that a field cannot be scrolled away from its caret with the pointer
-// alone, which is a thing a person only wants in an area big enough to be an editor.
+// **Both scroll to keep the caret in view, and no further than that takes**, so the text stays still
+// under a pointer that is placing the caret in it. How far is kept by the canvas (`writing.sysl`) and
+// bounded against the text every frame, so text replaced from underneath cannot leave a field scrolled
+// past the end of what it now holds. Neither can be scrolled away from its caret, which is a thing a
+// person only wants in an area big enough to be an editor.
+//
+// **A field without the keyboard shows its text from the start, and an area stays where it was.**
 
 // How much room there is between the border and the text.
 const FIELD_PAD: int = 6
@@ -83,9 +85,16 @@ impl View for Field
         // **The keys are applied before anything is drawn, so a frame shows what was just typed.**
         // Waiting for the rebuild the signal write causes would draw the previous text with the new
         // caret in it, which is one frame of the caret being visibly ahead of the letters.
+        val w: &Writing = c.writing(self.id) match
+            Some(kept) -> kept
+            None -> Writing(self.id)
         val (e, keyed) =
-            if mine then typing(c, was, inner, self.multiline)
+            if mine then typing(c, w, was, r, inner, self.multiline)
             else (Edited(was, nothing_selected()), false)
+
+        if mine then w.sel = e.sel
+        if mine || self.multiline then follow(c, w, e.text, clamped(w.sel, e.text).head, inner)
+        else w.left = 0
 
         if mine && e.text != was then self.text.set(e.text)
         if mine && e.sel != c.editing() then c.edit(e.sel)
@@ -114,7 +123,7 @@ impl View for Field
         c.clip(inner)
 
         if e.text.len == 0 && self.hint.len > 0 && !mine then hint(c, inner, self.hint)
-        else run(c, inner, e.text, e.sel, mine)
+        else run(c, w, inner, e.text, e.sel, mine)
 
         c.unclip()
         c.hit(r, self.grab)
@@ -173,33 +182,164 @@ text_area(text: &Signal[string], id: int, width: int = 320, rows: int = 5,
 // What this frame's pointer and keys did to the text, and whether the keys were what did it.
 //
 // **A drag and a key are exclusive on purpose**: while the pointer is down the selection is a
-// function of where the press began and where the pointer is now, which is `select.sysl`'s stateless
-// rule, and a key arriving mid-drag would be moving a caret that is about to be recomputed anyway.
-private typing(c: *Canvas, s: string, inner: Rect, multiline: bool) -> (Edited, bool)
-    val sel = clamped(c.editing(), s)
+// function of what the press took hold of and where the pointer is now, and a key arriving mid-drag
+// would be moving a caret that is about to be recomputed anyway.
+private typing(c: *Canvas, w: &Writing, s: string, r: Rect, inner: Rect, multiline: bool) -> (Edited, bool)
+    val hit = c.tapped(r)
+    val arrived = !w.here
 
-    // **The grab is claimed on the inside rather than on the whole field**, because the coordinates
-    // every offset below is worked out in are the inside's, and a grab is keyed by the rectangle
-    // that asked for it -- so the two have to be the same rectangle every frame.
-    if c.grab(inner, FIELD_SLOT)
-        val (ox, oy) = c.press_origin()
+    // **A field given the keyboard by anything but a press has its text selected**, so that typing
+    // replaces it, as Tab does everywhere; an area has the caret it was left with.
+    if arrived
+        if multiline then c.edit(clamped(w.sel, s))
+        elif !hit
+            w.left = 0
+            c.edit(Selection(0, s.len))
+
+        w.here = true
+
+    val sel = clamped(c.editing(), s)
+    var out = sel
+
+    // **A press places the caret where it landed, a double takes the word there and a triple the line**,
+    // or all of a field. With Shift held it extends what was selected instead.
+    if hit
+        val (tx, ty) = c.tap_point()
+
+        w.goal = None
+
+        if c.modifiers().shift && (multiline || !arrived)
+            w.unit = 1
+            w.grip = Selection(sel.anchor, sel.anchor)
+            out = Selection(sel.anchor, offset_at(c, w, s, inner, tx, ty))
+        else
+            w.unit = c.tap_count()
+            w.grip = taken(c, w, s, inner, multiline, tx, ty)
+            out = w.grip
+
+    // **The grab outlives the pointer leaving the field**, and what it extends is what the press took:
+    // a drag after a double-click selects by words.
+    if c.grab(r, FIELD_SLOT)
         val (px, py) = c.pointer()
 
-        return (Edited(s, Selection(offset_at(c, s, inner, ox, oy), offset_at(c, s, inner, px, py))), false)
+        out = spanning(w.grip, taken(c, w, s, inner, multiline, px, py))
+    elif !hit
+        var e = Edited(s, sel)
+        val rows = rows_in(c, inner)
 
-    // **A tap places the caret where it landed**, which a drag would otherwise have done: the grab
-    // above answers only while the pointer is still down, and a finger's is not.
-    if c.tapped(inner)
-        val (tx, ty) = c.tap_point()
-        val at = offset_at(c, s, inner, tx, ty)
+        for p in c.keys()
+            val next = one_key(c, w, e, p, multiline, rows)
 
-        return (Edited(s, Selection(at, at)), false)
+            w.did(e, next.0, next.1)
+            e = next.0
 
-    val (e, held) = all_with_kills(s, sel, c.keys(), multiline, c.killed())
+        return (e, true)
+
+    w.did(Edited(s, sel), Edited(s, out), Doing.Other)
+    (Edited(s, out), false)
+end typing
+
+// What one key does to a painted field, and what sort of edit it was. **The rules are `edit.sysl`'s;
+// here is what they cannot answer**: the clipboard, what was there before, and where a line's letters are.
+private one_key(c: *Canvas, w: &Writing, was: Edited, p: Press, multiline: bool, rows: usize) -> (Edited, Doing)
+    val chord = chord_of(p)
+    val k = meant(p, multiline)
+    val aim = w.goal
+
+    w.goal = None
+
+    val done = chord match
+        Some(Chord.Copy) -> Some(taken_to(c, was, false))
+        Some(Chord.Cut) -> Some(taken_to(c, was, true))
+        Some(Chord.Paste) ->
+            val t = pasted(c.clipboard(), multiline)
+
+            Some(if t.len == 0 then was else replace(was.text, was.sel, t))
+        Some(Chord.Undo) -> Some(w.undo(was))
+        Some(Chord.Redo) -> Some(w.redo(was))
+        _ -> None
+
+    done match
+        Some(e) ->
+            c.kill(c.killed().ended())
+            return (e, Doing.Other)
+        None -> ()
+
+    if multiline
+        val by = k.key match
+            Key.Up -> -1
+            Key.Down -> 1
+            Key.PageUp -> -int(rows)
+            Key.PageDown -> int(rows)
+            _ -> 0
+
+        if by != 0
+            c.kill(c.killed().ended())
+            return (Edited(was.text, risen(c, w, was, by, aim, k.shift)), Doing.Other)
+
+    val (e, held) = with_kills(was.text, was.sel, p, multiline, c.killed())
+    val how = k.key match
+        Key.Typed(_) if k.is_text -> Doing.Typing
+        Key.Backspace | Key.Delete if !k.by_word && !k.cmd && was.sel.empty() -> Doing.Erasing
+        _ -> Doing.Other
 
     c.kill(held)
-    (e, true)
-end typing
+    (e, how)
+end one_key
+
+// The selection put on the clipboard, and with `out` taken from the text. **Nothing selected leaves the
+// clipboard alone**, rather than emptying it.
+private taken_to(c: *Canvas, was: Edited, out: bool) -> Edited
+    if was.sel.empty() then return was
+
+    c.set_clipboard(selected_text(was.text, was.sel))
+
+    if out then replace(was.text, was.sel, "") else was
+end taken_to
+
+// The selection after a move of `by` lines. **It aims for where the caret was drawn**, not for how many
+// characters in it was, and for where it set out from rather than for the end of a short line crossed.
+// Above the first line is the start of the text and below the last is its end.
+private risen(c: *Canvas, w: &Writing, was: Edited, by: int, aim: Option[int], shift: bool) -> Selection
+    val v = line_starts(was.text).view()
+    val at = line_of(v, was.sel.head)
+    val x = aim.unwrap_or(across(c, line_text(was.text, v, at), was.sel.head - v[at]))
+    val want = int(at) + by
+    val last = int(v.len) - 1
+    val to =
+        if want < 0 && at == 0 then 0usize
+        elif want > last && int(at) == last then was.text.len
+        else
+            val i = usize(if want < 0 then 0 elif want > last then last else want)
+
+            w.goal = Some(x)
+            v[i] + nearest_to(c, line_text(was.text, v, i), x)
+
+    Selection(if shift then was.sel.anchor else to, to)
+end risen
+
+// What the pointer at `(x, y)` takes hold of: a place between two characters, or the word or line there,
+// by what the press was. A field's one line is all of it.
+private taken(c: *Canvas, w: &Writing, s: string, inner: Rect, multiline: bool, x: int, y: int) -> Selection
+    val at = offset_at(c, w, s, inner, x, y)
+
+    if w.unit < 2 then return Selection(at, at)
+    if w.unit > 2 then return if multiline then line_at(s, at) else Selection(0, s.len)
+
+    // **The word is the one under the pointer**, and the nearest place to it may be that word's far side.
+    val v = line_starts(s).view()
+    val i = line_of(v, at)
+    val line = line_text(s, v, i)
+    val col = at - v[i]
+    val under = across(c, line, col) > x - inner.x + w.left
+
+    word_at(s, if under && col > 0 then v[i] + step_left(line, boundaries(line).view(), col) else at)
+end taken
+
+// From what a press took to what the pointer is over now, the caret at the pointer's end.
+private spanning(grip: Selection, to: Selection) -> Selection =
+    if to.lo() < grip.lo() then Selection(grip.hi(), to.lo())
+    else Selection(grip.lo(), if to.hi() > grip.hi() then to.hi() else grip.hi())
 
 // The height of a line to divide by. A canvas that cannot measure answers zero, and a field drawn on
 // it has to lay out as one line to a row rather than divide by it.
@@ -213,26 +353,58 @@ end line_height
 //
 // **Past the last line lands at the end of the text and above the first lands at nothing**, which is
 // what makes dragging out of the box in either direction select to the end rather than stopping.
-private offset_at(c: *Canvas, s: string, inner: Rect, x: int, y: int) -> usize
+private offset_at(c: *Canvas, w: &Writing, s: string, inner: Rect, x: int, y: int) -> usize
     val h = line_height(c)
     val ls = line_starts(s)
     val v = ls.view()
-    val first = top_line(c, s, inner)
-    val down = (y - inner.y) / h + int(first)
+
+    // Above the top line is the one above it, so that a drag out of an area scrolls it.
+    val away = y - inner.y
+    val down = (if away < 0 then (away + 1) / h - 1 else away / h) + int(w.top)
     val i = if down < 0 then 0usize elif usize(down) >= v.len then v.len - 1 else usize(down)
 
-    v[i] + c.text_at(line_text(s, v, i), x - inner.x + shift(c, s, inner))
+    v[i] + nearest_to(c, line_text(s, v, i), x - inner.x + w.left)
 end offset_at
 
+// How far into `line` the boundary at `at` is drawn, in whole points. **Measured from the line's start
+// each time and rounded once**, so in a face whose letters advance by a fraction the caret is never more
+// than half a point from its letter, however long the line.
+private across(c: *Canvas, line: string, at: usize) -> int =
+    int((c.text_advance(if at >= line.len then line else line[0..<at]) + 0.5).floor())
+
+// The boundary in `line` nearest to `x` points from its start: the other way round, by the same measure.
+private nearest_to(c: *Canvas, line: string, x: int) -> usize
+    if x <= 0 then return 0usize
+
+    val bs = boundaries(line)
+    val v = bs.view()
+    val to = real(x)
+    var lo = 0usize
+    var hi = v.len - 1
+
+    if c.text_advance(line) <= to then return line.len
+
+    // `lo` is at or before the point and `hi` after it, until they are the two sides of one character.
+    while hi - lo > 1
+        val mid = (lo + hi) / 2
+
+        if c.text_advance(line[0..<v[mid]]) <= to then lo = mid else hi = mid
+
+    val before = c.text_advance(line[0..<v[lo]])
+    val after = c.text_advance(line[0..<v[hi]])
+
+    if to - before < after - to then v[lo] else v[hi]
+end nearest_to
+
 // The text, its selection and its caret, drawn from whichever line is first.
-private run(c: *Canvas, inner: Rect, s: string, sel: Selection, mine: bool)
+private run(c: *Canvas, w: &Writing, inner: Rect, s: string, sel: Selection, mine: bool)
     val look = c.theme()
     val h = line_height(c)
     val ls = line_starts(s)
     val v = ls.view()
-    val first = top_line(c, s, inner)
-    val sx = shift(c, s, inner)
-    val rows = if inner.h / h < 1 then 1usize else usize(inner.h / h)
+    val first = w.top
+    val sx = w.left
+    val rows = rows_in(c, inner)
     val last = if first + rows < v.len then first + rows else v.len
 
     for i in first..<last
@@ -246,8 +418,8 @@ private run(c: *Canvas, inner: Rect, s: string, sel: Selection, mine: bool)
         if !sel.empty() && sel.hi() > lo && sel.lo() <= hi
             val a = if sel.lo() < lo then lo else sel.lo()
             val b = if sel.hi() > hi then hi else sel.hi()
-            val x0 = c.text_x(line, a - lo)
-            val x1 = c.text_x(line, b - lo)
+            val x0 = across(c, line, a - lo)
+            val x1 = across(c, line, b - lo)
 
             c.fill(Rect(inner.x + x0 - sx, y, x1 - x0, h), look.selection)
 
@@ -257,7 +429,7 @@ private run(c: *Canvas, inner: Rect, s: string, sel: Selection, mine: bool)
         val at = line_of(v, sel.head)
 
         if at >= first && at < last
-            val x = c.text_x(line_text(s, v, at), sel.head - v[at])
+            val x = across(c, line_text(s, v, at), sel.head - v[at])
 
             c.fill(Rect(inner.x + x - sx, inner.y + int(at - first) * h, CARET_W, h), look.ink)
 end run
@@ -276,29 +448,33 @@ private const HINT_DIM: int = 55
 
 // ## Where the run is, given where the caret is
 
-// How far the text is scrolled sideways: enough to keep the caret inside, and no further.
-//
-// **Computed rather than remembered**, which is the whole reason a field keeps no state. It is a
-// function of the caret alone, so replacing the text from underneath cannot leave a field scrolled
-// past the end of what it now holds.
-private shift(c: *Canvas, s: string, inner: Rect) -> int
-    val sel = clamped(c.editing(), s)
+// Scrolls so that the caret at `head` is inside, moving as little as that takes and leaving no more room
+// after the text than the caret needs.
+private follow(c: *Canvas, w: &Writing, s: string, head: usize, inner: Rect)
     val v = line_starts(s).view()
-    val at = line_of(v, sel.head)
-    val x = c.text_x(line_text(s, v, at), sel.head - v[at])
+    val at = line_of(v, head)
+    val line = line_text(s, v, at)
+    val x = across(c, line, head - v[at])
+    val room = inner.w - CARET_W
+    val over = across(c, line, line.len) - room
+    val rows = rows_in(c, inner)
 
-    if x > inner.w - CARET_W then x - inner.w + CARET_W else 0
-end shift
+    if w.left > over then w.left = over
+    if x - w.left > room then w.left = x - room
+    if x < w.left then w.left = x
+    if w.left < 0 then w.left = 0
 
-// And which line is drawn at the top, by the same rule.
-private top_line(c: *Canvas, s: string, inner: Rect) -> usize
-    val h = line_height(c)
-    val rows = if inner.h / h < 1 then 1usize else usize(inner.h / h)
-    val v = line_starts(s).view()
-    val at = line_of(v, clamped(c.editing(), s).head)
+    if at < w.top then w.top = at
+    if at >= w.top + rows then w.top = at - rows + 1
+    if w.top + rows > v.len then w.top = if v.len > rows then v.len - rows else 0
+end follow
 
-    if at >= rows then at - rows + 1 else 0usize
-end top_line
+// How many whole lines there is room for, and never none.
+private rows_in(c: *Canvas, inner: Rect) -> usize
+    val n = inner.h / line_height(c)
+
+    if n < 1 then 1 else usize(n)
+end rows_in
 
 // ## Lines, which a field has one of and an area has several
 
@@ -333,11 +509,17 @@ private line_text(s: string, ls: []const usize, i: usize) -> string
     if lo >= hi then "" else s[lo..<hi]
 end line_text
 
-// A selection bounded against the text it is in, since one outlives the run it was made in.
-private clamped(sel: Selection, s: string) -> Selection
-    val n = s.len
-    val a = if sel.anchor > n then n else sel.anchor
-    val h = if sel.head > n then n else sel.head
+// A selection bounded against the text it is in and backed onto characters' starts, since one outlives
+// the run it was made in.
+private clamped(sel: Selection, s: string) -> Selection = Selection(held_in(sel.anchor, s), held_in(sel.head, s))
 
-    Selection(a, h)
-end clamped
+private held_in(at: usize, s: string) -> usize
+    if at >= s.len then return s.len
+
+    var i = at
+
+    while i > 0 && !starts_char(s.bytes, i)
+        i -= 1
+
+    i
+end held_in

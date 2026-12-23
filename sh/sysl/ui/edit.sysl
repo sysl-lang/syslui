@@ -37,6 +37,9 @@ private unchanged(s: string, sel: Selection) -> Edited = Edited(s, sel)
 //
 // **On a Mac the system's own Ctrl keys are here too**; see `with_kills`. The text they kill is lost
 // to a caller of this function, so Ctrl+Y does nothing in it: `apply_all` and a painted field keep it.
+//
+// **The shortcut key and A selects everything; its C, X, V and Z do nothing here**, because a clipboard
+// and what was there before are more than a string and a caret. `writing.sysl` has those.
 apply(s: string, sel: Selection, p: Press, multiline: bool = false) -> Edited =
     with_kills(s, sel, p, multiline, Killed()).0
 
@@ -120,8 +123,67 @@ private[ui] with_kills(s: string, sel: Selection, p: Press, multiline: bool, hel
 
             (out, held.ended())
 
-        letter -> (named(s, sel, system_key(letter, p.shift).unwrap_or(p), multiline), held.ended())
+        _ ->
+            val out =
+                if chord_of(p, mac) == Some(Chord.SelectAll) then Edited(s, Selection(0, s.len))
+                else named(s, sel, meant(p, multiline, mac), multiline)
+
+            (out, held.ended())
 end with_kills
+
+// What the shortcut key and a letter ask of any text: a field, an area and the code editor alike.
+private[ui] enum Chord derives Eq
+    SelectAll
+    Copy
+    Cut
+    Paste
+    Undo
+    Redo
+end Chord
+
+// Which of them a press is, or `None`. **⌘ with A C X V Z, and Shift+Z, on a Mac; elsewhere the same
+// with Ctrl, Ctrl+Y as well, and the older Ctrl+Insert, Shift+Insert and Shift+Delete.**
+//
+// **Alt held is no chord**: AltGr arrives as Ctrl and Alt together on some keyboards, and there it is
+// how a letter is typed.
+private[ui] chord_of(p: Press, mac: bool = COMMAND_IS_CMD) -> Option[Chord]
+    if p.alt then return None
+
+    if if mac then p.cmd else p.ctrl
+        p.key match
+            Key.Typed(t) -> t.to_lower() match
+                "a" -> return Some(Chord.SelectAll)
+                "c" -> return Some(Chord.Copy)
+                "x" -> return Some(Chord.Cut)
+                "v" -> return Some(Chord.Paste)
+                "z" -> return Some(if p.shift then Chord.Redo else Chord.Undo)
+                "y" if !mac -> return Some(Chord.Redo)
+                _ -> ()
+            Key.Insert if !mac -> return Some(Chord.Copy)
+            _ -> ()
+    elif !mac && p.shift && !p.cmd
+        if p.key == Key.Insert then return Some(Chord.Paste)
+        if p.key == Key.Delete then return Some(Chord.Cut)
+
+    None
+end chord_of
+
+// The key a press stands for in a field or an area: a Mac's Ctrl letter is the key it names, and ⌘ with
+// an arrow goes to the ends of the line, or up and down of the text. **In a Mac's field Up and Down are
+// its ends too**; elsewhere they are nothing there.
+private[ui] meant(p: Press, multiline: bool, mac: bool = COMMAND_IS_CMD) -> Press
+    val k = system_key(system_letter(p, mac), p.shift).unwrap_or(p)
+    val whole = key -> press(key, shift = k.shift, ctrl = true)
+
+    k.key match
+        Key.Left if k.cmd -> press(Key.Home, shift = k.shift)
+        Key.Right if k.cmd -> press(Key.End, shift = k.shift)
+        Key.Up if k.cmd || (mac && !multiline) -> whole(Key.Home)
+        Key.Down if k.cmd || (mac && !multiline) -> whole(Key.End)
+        Key.Home if k.cmd -> whole(Key.Home)
+        Key.End if k.cmd -> whole(Key.End)
+        _ -> k
+end meant
 
 // The two characters Ctrl+T swaps, as where the first starts, where the second does and where it ends:
 // the ones either side of the caret, or the two before it at the end of a line. `None` where the line
@@ -151,13 +213,26 @@ private named(s: string, sel: Selection, p: Press, multiline: bool) -> Edited
         // **Backspace with something selected deletes the selection and nothing more**, which is the
         // rule people expect and also the one that keeps a delete from ever needing to look at a
         // character boundary: the ends of a selection are already on them.
+        //
+        // **With Alt or Ctrl it is the word beside the caret that goes, and with ⌘ the line up to it**,
+        // or at a line's start the break before it.
         Key.Backspace ->
             if !sel.empty() then replace(s, sel, "")
-            else replace(s, Selection(step_left(s, v, sel.head), sel.head), "")
+            else
+                val start = if multiline then line_start(s, sel.head) else 0
+                val to =
+                    if p.cmd && start < sel.head then start
+                    elif p.by_word then word_left(s, v, sel.head)
+                    else step_left(s, v, sel.head)
+
+                replace(s, Selection(to, sel.head), "")
 
         Key.Delete ->
             if !sel.empty() then replace(s, sel, "")
-            else replace(s, Selection(sel.head, step_right(s, v, sel.head)), "")
+            else
+                val to = if p.by_word then word_right(s, v, sel.head) else step_right(s, v, sel.head)
+
+                replace(s, Selection(sel.head, to), "")
 
         // **A left arrow over a selection collapses to its left-hand end rather than moving**, which
         // is why this is not simply `step_left`: a person who has selected a word and presses left
@@ -219,7 +294,7 @@ end all_with_kills
 // outlives the run it was made in, and a rebuild can shorten the text under one that nothing has
 // cleared. An edit that sliced past the end would be a crash arriving one frame after the change
 // that caused it.
-private replace(s: string, sel: Selection, ins: string) -> Edited
+private[ui] replace(s: string, sel: Selection, ins: string) -> Edited
     val n = s.len
     val lo = if sel.lo() > n then n else sel.lo()
     val hi = if sel.hi() > n then n else sel.hi()
@@ -314,6 +389,52 @@ private[ui] word_right(s: string, bs: []const usize, at: usize) -> usize
 
     bs[i]
 end word_right
+
+// What kind of character a double-click takes a run of: a space, a letter or digit, or a mark. A line
+// break is none of them, so no word crosses one.
+private kind_at(s: string, bs: []const usize, k: usize) -> int
+    val b = s.bytes[bs[k]]
+
+    if b == u8('\n') then 0
+    elif blank(s, bs, k) then 1
+    elif b >= 0x80 || b == u8('_') || (b >= u8('0') && b <= u8('9')) || (b >= u8('a') && b <= u8('z')) ||
+         (b >= u8('A') && b <= u8('Z')) then 2
+    else 3
+end kind_at
+
+// The word the character at `at` is in, which is what a double-click selects: a run of letters and
+// digits, of spaces, or of marks. At a line's end it is the last word of the line, and on an empty line
+// nothing.
+private[ui] word_at(s: string, at: usize) -> Selection
+    val bs = boundaries(s)
+    val v = bs.view()
+    val last = v.len - 1
+    var i = slot(v, at)
+
+    if i == last || kind_at(s, v, i) == 0
+        if i == 0 || kind_at(s, v, i - 1) == 0 then return Selection(v[i], v[i])
+
+        i -= 1
+
+    val kind = kind_at(s, v, i)
+    var lo = i
+    var hi = i + 1
+
+    while lo > 0 && kind_at(s, v, lo - 1) == kind
+        lo -= 1
+
+    while hi < last && kind_at(s, v, hi) == kind
+        hi += 1
+
+    Selection(v[lo], v[hi])
+end word_at
+
+// The line `at` is on with the break that ends it, which is what a triple-click selects.
+private[ui] line_at(s: string, at: usize) -> Selection
+    val stop = line_end(s, at)
+
+    Selection(line_start(s, at), if stop < s.len then stop + 1 else stop)
+end line_at
 
 // ## Lines, which only an area has
 
