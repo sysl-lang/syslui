@@ -1,2 +1,3 @@
 *.syslib
 sysl.sum
+/bench/bench

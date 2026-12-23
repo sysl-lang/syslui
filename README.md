@@ -1192,6 +1192,22 @@ getting those onto a screen is the application's: a streaming texture on the des
 Android, since SDL3 is the presenter on both. That split is what keeps one backend serving two
 platforms, and it is why this package asks for no window system of its own.
 
+**A glyph is rasterized once and painted from then on.** PlutoVG fills a run as one path, which costs
+the square of the run's length, so the canvas keeps how much of each pixel each glyph covers — by
+face, size, style, scale and position within the pixel, to a 1024th — and paints a run from those
+with PlutoVG's own blending. Up to 16 MB is kept, the sizes longest unused going first. PlutoVG still
+draws what cannot be kept exactly: glyphs over about 190 pixels, a canvas that is turned, one whose
+owner gave it a clip, an opacity or an operator of its own, and a run cut through part of a pixel.
+Colour emoji are PlutoVG's too.
+
+`bench/` times it with no window: a terminal's screen, an editor and a page of labels.
+
+```
+cd bench
+sysl build . -O2 --lib ..
+/usr/bin/time -l ./bench terminal 100 2 /System/Library/Fonts/Menlo.ttc
+```
+
 The arithmetic that can be *wrong* — the half-width inset a centred stroke needs to land inside the
 rectangle layout settled on, the smaller radius that inset corner takes, the channel conversion, and
 a line height read from a `descent` whose sign is a matter of convention — is lifted out of the
