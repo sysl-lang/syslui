@@ -493,8 +493,7 @@ struct Editor
         val (a, b) = self.grip
         val (from, to) = self.taken(x, y)
 
-        if from.before(a) then self.doc.select_range(b, from)
-        else self.doc.select_range(a, if b.before(to) then to else b)
+        if from.before(a) then self.doc.select_range(b, from) else self.doc.select_range(a, to)
 
         self.followed = (x, y)
         self.follow = true

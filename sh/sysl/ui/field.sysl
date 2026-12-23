@@ -361,8 +361,7 @@ end taken
 
 // From what a press took to what the pointer is over now, the caret at the pointer's end.
 private spanning(grip: Selection, to: Selection) -> Selection =
-    if to.lo() < grip.lo() then Selection(grip.hi(), to.lo())
-    else Selection(grip.lo(), if to.hi() > grip.hi() then to.hi() else grip.hi())
+    if to.lo() < grip.lo() then Selection(grip.hi(), to.lo()) else Selection(grip.lo(), to.hi())
 
 // The height of a line to divide by. A canvas that cannot measure answers zero, and a field drawn on
 // it has to lay out as one line to a row rather than divide by it.

@@ -550,20 +550,16 @@ private a_drag_that_scrolls_keeps_its_start()
     assert(d.anchor() == Pos(0, 1), s"from the first row still, at ${d.anchor().row}")
     c.point(0, 0, false)
 
-    d.go(0, 0)
-    e.reveal()
-    held_at(&c, e, r, 40 + 8, 5)
-    c.point(0, 0, false)
+    e.scroll_by(-8, 0)
 
     // The last row shown, whose break takes the caret to the next.
     pressed_at(&c, e, r, 40 + 8, 40, 3)
-
-    val took = d.selected()
+    assert_eq(e.first_row(), 1, "brought into view")
 
     for _ in 0..<4
         held_at(&c, e, r, 40 + 8, 40)
 
-    assert_eq(d.selected(), took)
+    assert_eq(d.selected(), "r2\n")
 end a_drag_that_scrolls_keeps_its_start
 
 @test
