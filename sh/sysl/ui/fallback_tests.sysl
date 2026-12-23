@@ -392,6 +392,9 @@ private a_mark_that_makes_no_character_of_the_face_is_drawn_as_it_comes()
     val (font, few) = (marks(), made([Block(0x65, 500, 500), Block(0x301, 400, 300)]))
     var p = sheet(font, [])
     var bare = sheet(few, [])
+    var helped = sheet(few, [keep(made([Block(0xE9, 600, 700)]))])
+
+    assert_eq(wide(&helped, "e\u{301}e"), 12 + 10, "where a fallback has the character, that is drawn")
 
     assert_eq(wide(&p, "x\u{301}"), 18, "there is no such character")
     assert_eq(wide(&bare, "e\u{301}"), 18, "there is, and the face lacks it")

@@ -267,7 +267,8 @@ private[ui] struct Cuts
         ascii && cut.latin(vg) || cut.all(vg, t, false)
     end simple
 
-    // `t` with every letter and mark that make one character of a regular face as that character.
+    // `t` with every letter and mark that make one character, of a regular face or of a fallback, as that
+    // character.
     //
     // **PlutoVG places no marks**: it draws one after its letter, as wide as the font says a mark is. So a
     // letter and an accent typed as two characters, as a Mac's file names have them, are drawn as the
@@ -287,6 +288,11 @@ private[ui] struct Cuts
                     Some(one) ->
                         if self.styled[style.index()].all(vg, one, true) || self.made[style.index()].all(vg, one, true)
                             s = one
+                        else
+                            for f in self.fallbacks
+                                if f.outline(style).is_some() && f.covers(one)
+                                    s = one
+                                    break
 
             out = out + s
             at += g.len
