@@ -3,7 +3,7 @@ module sh.sysl.ui
 import sysl.buf.{Buf, buf}
 import sysl.container.{Map, map}
 import sysl.slices.as_ptr
-import sysl.unicode.{Form, graphemes_of, normalize}
+import sysl.unicode.{Form, graphemes_of, is_mark, normalize}
 import sh.sysl.plutovg
 import sh.sysl.plutovg.c as native
 
@@ -250,13 +250,49 @@ private[ui] struct Cuts
 
     // Whether all of `t` comes out of `cut`, as nearly every run does.
     private simple(self, vg: &plutovg.Canvas, cut: &Cut, t: string) -> bool
-        if self.fallbacks.len == 0 && !cut.own then return true
+        var ascii = true
 
         for b in t.bytes
-            if b >= 0x80 then return cut.all(vg, t, false)
+            // Every character from U+0300, where the marks begin, starts with a byte this high.
+            if b >= 0xCC
+                if joins(t) then return false
 
-        cut.latin(vg) || cut.all(vg, t, false)
+                ascii = false
+                break
+
+            if b >= 0x80 then ascii = false
+
+        if self.fallbacks.len == 0 && !cut.own then return true
+
+        ascii && cut.latin(vg) || cut.all(vg, t, false)
     end simple
+
+    // `t` with every letter and mark that make one character of a regular face as that character.
+    //
+    // **PlutoVG places no marks**: it draws one after its letter, as wide as the font says a mark is. So a
+    // letter and an accent typed as two characters, as a Mac's file names have them, are drawn as the
+    // accented letter. What composes to nothing the face has is left, and is drawn as it comes.
+    private whole(self, vg: &plutovg.Canvas, style: FontStyle, t: string) -> string
+        if !joins(t) then return t
+
+        var out = ""
+        var at = 0usize
+
+        for g in graphemes_of(t.bytes)
+            var s = t[at..<at + g.len]
+
+            if joins(s)
+                composed(s) match
+                    None -> ()
+                    Some(one) ->
+                        if self.styled[style.index()].all(vg, one, true) || self.made[style.index()].all(vg, one, true)
+                            s = one
+
+            out = out + s
+            at += g.len
+
+        out
+    end whole
 
     // Draw `t` inside the box from `(x, top)` to `w` across and `h` down, its baseline at `y`.
     //
@@ -340,7 +376,7 @@ private[ui] struct Cuts
             Some(known) -> return known
             None -> ()
 
-        val out = self.split(vg, style, t)
+        val out = self.split(vg, style, self.whole(vg, style, t))
 
         if self.mixed[i].len() >= REMEMBERED then self.mixed[i] = map()
 
@@ -370,7 +406,9 @@ private[ui] struct Cuts
 
         while i < ends.len()
             val s = t[at..<ends[i]]
-            val own = cut.all(vg, s, false)
+
+            // With no other face to look in, the run is this one's whatever it lacks.
+            val own = self.fallbacks.len == 0 && !cut.own || cut.all(vg, s, false)
 
             if own || spare.all(vg, s, false) || self.fallbacks.len == 0
                 if own != mine
@@ -421,21 +459,17 @@ private[ui] struct Cuts
 
         // **A letter and a mark that are one character are looked for as one**, as names from a Mac's disk
         // come apart: `か` and U+3099 are `が`, which every kana face has, and Hangul likewise.
-        val whole = normalize(Form.Nfc, s)
-
-        if whole.len != s.len
-            for cut in [self.styled[style.index()], self.made[style.index()]]
-                if cut.all(vg, whole, true)
-                    out.push(Piece(Outlines(cut), cut.quiet(vg, whole)))
-                    return 1
-
-            for f in self.fallbacks
-                f.outline(style) match
-                    None -> ()
-                    Some(cut) ->
-                        if f.covers(whole)
-                            out.push(Piece(Outlines(cut), loud(whole)))
-                            return 1
+        // The regular faces were asked by `whole`.
+        composed(s) match
+            None -> ()
+            Some(one) ->
+                for f in self.fallbacks
+                    f.outline(style) match
+                        None -> ()
+                        Some(cut) ->
+                            if f.covers(one)
+                                out.push(Piece(Outlines(cut), loud(one)))
+                                return 1
 
         // The word: up to the next cluster that is a picture or that the regular faces have.
         var stop = i + 1
@@ -451,6 +485,7 @@ private[ui] struct Cuts
 
         var best: Option[&Cut] = None
         var most = 0usize
+        var said = ""
 
         for f in self.fallbacks
             if most == stop - i then break
@@ -459,20 +494,28 @@ private[ui] struct Cuts
                 None -> ()
                 Some(cut) ->
                     var n = 0usize
-
                     var start = at
+                    var text = ""
 
-                    while i + n < stop && f.covers(t[start..<ends[i + n]])
+                    while i + n < stop
+                        val part = t[start..<ends[i + n]]
+                        val one = composed(part).unwrap_or(part)
+                        val has = f.covers(one)
+
+                        if !has && !f.covers(part) then break
+
+                        text = text + loud(if has then one else part)
                         start = ends[i + n]
                         n += 1
 
                     if n > most
                         most = n
                         best = Some(cut)
+                        said = text
 
         best match
             Some(cut) ->
-                out.push(Piece(Outlines(cut), loud(t[at..<ends[i + most - 1]])))
+                out.push(Piece(Outlines(cut), said))
                 return most
             None -> ()
 
@@ -498,6 +541,34 @@ private[ui] struct Cuts
         false
     end picture
 end Cuts
+
+// Whether `t` has a character that may be one with the character before it: a mark, or the vowel or the
+// last consonant of a Hangul syllable that comes apart.
+private joins(t: string) -> bool
+    for c in t.chars
+        val u = u32(c)
+
+        // Kana's own marks end at U+309A; Han and whole Hangul have none, and are most of what there is.
+        if u < 0x300 || u >= 0x3100 && u < 0xA000 || u >= 0xAC00 && u < 0xD7A4 then continue
+        if u >= 0x1160 && u < 0x1200 || is_mark(c) then return true
+
+    false
+end joins
+
+// `s` in fewer characters, where some of it composes. **Counted in characters and not in bytes**: `ạ` is
+// three bytes either way.
+private composed(s: string) -> Option[string]
+    val one = normalize(Form.Nfc, s)
+
+    if count(one) < count(s) then Some(one) else None
+
+private count(s: string) -> int
+    var n = 0
+
+    for _ in s.chars do n += 1
+
+    n
+end count
 
 // `s` without the characters that draw nothing: a fallback is not asked whether it has them.
 private loud(s: string) -> string

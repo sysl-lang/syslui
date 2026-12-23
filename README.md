@@ -312,6 +312,12 @@ fallback_font(() -> Some(bytes))        // face 0; a second argument picks one f
 - **The line keeps the main face's height and baseline**, and bold and italic are made for a fallback as
   they are for the main face.
 - **An accent, a joiner or a variation selector stays with its letter**, which is drawn whole by one face.
+- **A letter and an accent typed as two characters are drawn as the accented letter**, `e` and U+0301 as
+  `é`, wherever the text's own face or a fallback has it, with or without fallbacks given. A Mac's file names come
+  apart like that, Hangul and kana included. They are measured as they are drawn, a click lands on either
+  side of the two and not between them, and the string is not changed. **A mark that makes no character the
+  face has is not placed over its letter**: it is drawn after it, in the room the font gives a mark. That
+  is `x` with an accent, and most Hebrew points.
 - **Emoji are pictures, in colour**, from a face that keeps PNGs: `sbix` (Apple) or `CBDT` (Noto). Flags,
   skin tones, keycaps and joined people are one picture where the face has one. A face with only `COLR`
   layers is passed over.
