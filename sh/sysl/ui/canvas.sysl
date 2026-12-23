@@ -2,6 +2,7 @@ module sh.sysl.ui
 
 import sysl.buf.{Buf, buf}
 import sysl.math.Float
+import sysl.unicode.graphemes_of
 
 // What a frame is drawn through, and what tells a view how big its text is.
 //
@@ -429,29 +430,29 @@ trait Canvas
     //
     // **The default body is written in terms of `text_size`, so no backend has to implement it** --
     // a canvas that can measure a run can measure its prefixes, and that is all a hit test is. It
-    // walks characters and builds the prefix as it goes, which is how the offset comes out on a
-    // character boundary and never inside a multi-byte one.
+    // walks the run a character at a time, as a reader counts them, which is how the offset never
+    // comes out inside a multi-byte one or between a letter and its mark.
     //
-    // It is linear in the length of the run and allocates a prefix per character, which is honest
-    // rather than good: a backend with a real shaper knows the answer directly and should override
-    // this. It is not on a per-frame path -- only a drag asks.
+    // It measures a prefix per character, which is honest rather than good: a backend with a real
+    // shaper knows the answer directly and should override this. It is not on a per-frame path --
+    // only a drag asks.
     //
     // **Past the middle of a character snaps past it**, which is what makes a click land where a
     // person points rather than always before the letter they aimed at.
     text_at(*self, s: string, x: int) -> usize
         if x <= 0 then return 0usize
 
-        var prefix = ""
+        var at = 0usize
         var before = 0
 
-        for ch in s.chars
-            val next = prefix + s"${ch}"
-            val after = self.text_size(next).w
+        for g in graphemes_of(s.bytes)
+            val next = at + g.len
+            val after = self.text_size(s[0..<next]).w
 
-            if x < (before + after) / 2 then return prefix.len
-            if x < after then return next.len
+            if x < (before + after) / 2 then return at
+            if x < after then return next
 
-            prefix = next
+            at = next
             before = after
 
         s.len
