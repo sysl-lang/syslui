@@ -278,6 +278,17 @@ impl Canvas for PlutoCanvas
         self.vg.restore()
     end text
 
+    override text_in(*self, r: Rect, t: string)
+        val at = self.now()
+
+        self.vg.save()
+        self.path(r, 0)
+        self.vg.clip()
+        self.use(self.text_ink())
+        self.cuts.fit(self.vg, at.style, t, f32(r.x), f32(r.y), f32(r.w), f32(r.h), f32(r.y + at.ascent), at.pt)
+        self.vg.restore()
+    end text_in
+
     // PlutoVG cuts the clip through the matrix in force, so it lands where the drawing does; the stack
     // keeps it where it lands, beside the pointer it is compared with.
     clip(*self, r: Rect)
@@ -640,13 +651,18 @@ impl Pointing for PlutoCanvas
 //
 // `bold`, `italic` and `bold_italic` are the same family's other faces, for `.bold()` and `.italic()`.
 // One that is not given is made from those that are; see `Cuts`.
+//
+// `fallbacks` are the faces to look in, in order, for a character `face` lacks. With none it is drawn as
+// the face's missing-character box. Each remembers what it has read, so canvases made one after another
+// are best given the same ones.
 pluto_canvas(vg: &plutovg.Canvas, face: &plutovg.Font, size: f32, bold: Option[&plutovg.Font] = None,
-             italic: Option[&plutovg.Font] = None, bold_italic: Option[&plutovg.Font] = None) -> PlutoCanvas
+             italic: Option[&plutovg.Font] = None, bold_italic: Option[&plutovg.Font] = None,
+             fallbacks: []const &FallbackFont = []) -> PlutoCanvas
     var sizings: Buf[&Sizing] = buf()
 
     sizings.push(sizing(face, size, font_style()))
 
-    PlutoCanvas(vg, face, cuts(face, bold, italic, bold_italic), buf(), sizings, buf(), -1, -1, false,
+    PlutoCanvas(vg, face, cuts(face, bold, italic, bold_italic, fallbacks), buf(), sizings, buf(), -1, -1, false,
                 hits(), clips(), grabbing(), buf(), phases(), buf(), dark(), buf(), keyboard(), chord(),
                 covers(), shaping(), transforms(), tips())
 end pluto_canvas

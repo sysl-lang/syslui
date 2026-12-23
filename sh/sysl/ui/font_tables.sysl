@@ -1,0 +1,165 @@
+module sh.sysl.ui
+
+// What this package reads out of a font file for itself: which characters it has, and how wide a
+// glyph is. PlutoVG answers neither of a character it lacks, and opens nothing but outlines.
+//
+// **Every read is checked against the end of the file and answers zero past it**, so a file that is
+// cut short or is not a font is one with nothing in it.
+
+private[ui] be16(b: []const u8, at: usize) -> usize =
+    if at + 2 > b.len || at + 2 < at then 0 else usize(b[at]) << 8 | usize(b[at + 1])
+
+private[ui] be32(b: []const u8, at: usize) -> usize = be16(b, at) << 16 | be16(b, at + 2)
+
+// A signed 16-bit field, as most distances in a font are.
+private[ui] signed16(b: []const u8, at: usize) -> int
+    val v = int(be16(b, at))
+
+    if v >= 0x8000 then v - 0x10000 else v
+
+private[ui] signed8(b: []const u8, at: usize) -> int
+    if at >= b.len then return 0
+
+    val v = int(b[at])
+
+    if v >= 0x80 then v - 0x100 else v
+
+// One face of a file: its bytes, and where its table directory and its character map start.
+private[ui] struct Tables
+    b: []const u8
+    base: usize
+    cmap: usize
+
+    // Where a table starts and how long it is; `None` where the face has none of that name.
+    private[ui] table(&self, tag: string) -> Option[(usize, usize)]
+        val name = tag.bytes
+
+        for i in 0..<be16(self.b, self.base + 4)
+            val at = self.base + 12 + 16 * i
+
+            if at + 16 > self.b.len then return None
+
+            if self.b[at] == name[0] && self.b[at + 1] == name[1] && self.b[at + 2] == name[2] &&
+               self.b[at + 3] == name[3]
+                return Some((be32(self.b, at + 8), be32(self.b, at + 12)))
+
+        None
+    end table
+
+    // The glyph for `c`; 0 is the missing-character box, and so *no glyph*.
+    private[ui] glyph(&self, c: u32) -> usize
+        if self.cmap == 0 then return 0
+        if be16(self.b, self.cmap) == 12 then return self.glyph12(usize(c))
+
+        self.glyph4(usize(c))
+    end glyph
+
+    // Format 12: sorted groups of (first, last, first glyph).
+    private glyph12(&self, c: usize) -> usize
+        var lo = 0usize
+        var hi = be32(self.b, self.cmap + 12)
+
+        while lo < hi
+            val mid = lo + (hi - lo) / 2
+            val at = self.cmap + 16 + 12 * mid
+
+            if c > be32(self.b, at + 4)
+                lo = mid + 1
+            elif c < be32(self.b, at)
+                hi = mid
+            else
+                // A file that ends inside its groups reads as zeros, which name glyph 0.
+                return be32(self.b, at + 8) + c - be32(self.b, at)
+
+        0
+    end glyph12
+
+    // Format 4: sorted segments, in four arrays one after another, for the first 65 536 characters.
+    private glyph4(&self, c: usize) -> usize
+        if c > 0xFFFF then return 0
+
+        val twice = be16(self.b, self.cmap + 6)
+        val ends = self.cmap + 14
+        var lo = 0usize
+        var hi = twice / 2
+
+        while lo < hi
+            val mid = lo + (hi - lo) / 2
+
+            if c > be16(self.b, ends + 2 * mid) then lo = mid + 1 else hi = mid
+
+        if lo >= twice / 2 then return 0
+
+        val first = be16(self.b, ends + 2 + twice + 2 * lo)
+
+        if c < first then return 0
+
+        val delta = be16(self.b, ends + 2 + 2 * twice + 2 * lo)
+        val at = ends + 2 + 3 * twice + 2 * lo
+        val range = be16(self.b, at)
+
+        if range == 0 then return (c + delta) & 0xFFFF
+
+        val g = be16(self.b, at + range + 2 * (c - first))
+
+        if g == 0 then 0 else (g + delta) & 0xFFFF
+    end glyph4
+
+    // How far glyph `g` advances, as a fraction of the size it is drawn at.
+    private[ui] advance(&self, g: usize) -> f32
+        val head = self.start("head")
+        val wide = self.start("hmtx")
+        val long = be16(self.b, self.start("hhea") + 34)
+        val em = be16(self.b, head + 18)
+
+        if long == 0 || em == 0 then return 1.0
+
+        val i = if g < long then g else long - 1
+
+        f32(int(be16(self.b, wide + 4 * i))) / f32(int(em))
+    end advance
+
+    // Where a table starts, or past the end of the file, where every read is zero.
+    private[ui] start(&self, tag: string) -> usize =
+        self.table(tag) match
+            Some((at, _)) -> at
+            None -> self.b.len
+end Tables
+
+// Face `index` of the font in `b`; `None` where `b` is no font or has no such face.
+private[ui] tables(b: []const u8, index: int) -> Option[&Tables]
+    var base = 0usize
+
+    if be32(b, 0) == 0x74746366
+        if index < 0 || usize(index) >= be32(b, 8) then return None
+
+        base = be32(b, 12 + 4 * usize(index))
+    elif index != 0
+        return None
+
+    val kind = be32(b, base)
+
+    if kind != 0x00010000 && kind != 0x4F54544F && kind != 0x74727565 then return None
+
+    val bare: &Tables = Tables(b, base, 0)
+
+    bare.table("cmap") match
+        None -> None
+        Some((at, _)) -> Some(Tables(b, base, unicode_map(b, at)))
+end tables
+
+// The subtable to look characters up in: one that reaches past U+FFFF where there is one.
+private unicode_map(b: []const u8, at: usize) -> usize
+    var small = 0usize
+
+    for i in 0..<be16(b, at + 2)
+        val r = at + 4 + 8 * i
+        val platform = be16(b, r)
+        val sub = at + be32(b, r + 4)
+
+        if platform == 0 || platform == 3 && (be16(b, r + 2) == 1 || be16(b, r + 2) == 10)
+            if be16(b, sub) == 12 then return sub
+            if be16(b, sub) == 4 then small = sub
+
+    small
+end unicode_map

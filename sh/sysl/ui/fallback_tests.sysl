@@ -1,0 +1,521 @@
+module sh.sysl.ui
+@tests
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.plutovg
+
+// Characters the text's own face lacks.
+//
+// **Every font here is made by the test that uses it**, so nothing depends on what is installed: a face
+// is a few rectangles, one for each character, whose heights and widths say which face drew them.
+
+// Bytes being written, as a font has them: the most significant first.
+private struct Out
+    b: Buf[u8]
+
+    u8s(&self, v: int) = self.b.push(u8(v & 0xFF))
+
+    u16s(&self, v: int)
+        self.u8s(v >> 8)
+        self.u8s(v)
+
+    u32s(&self, v: int)
+        self.u16s(v >> 16)
+        self.u16s(v)
+
+    all(&self, vs: []const int) = for v in vs do self.u16s(v)
+
+    len(&self) -> int = int(self.b.len())
+end Out
+
+private out() -> &Out = Out(buf())
+
+// A character of a made face: how wide and how tall its rectangle is, in thousandths of the size.
+private struct Block
+    c: int
+    w: int
+    h: int
+end Block
+
+private struct Named
+    tag: string
+    b: &Out
+end Named
+
+private const GRIN: int = 0x1F600
+
+// A font of `blocks`, glyph 1 onwards, with `more` tables beside the ones every font has. Glyph 0, the
+// missing-character box, is 300 wide and 100 tall.
+private made(blocks: []const Block, more: []const Named = []) -> Buf[u8]
+    val n = int(blocks.len) + 1
+    val (glyf, loca, hmtx, cmap) = (out(), out(), out(), out())
+
+    for i in 0..<n
+        val k = if i == 0 then Block(0, 300, 100) else blocks[usize(i - 1)]
+
+        loca.u32s(glyf.len())
+        hmtx.all([k.w, 0])
+        glyf.all([1, 0, 0, k.w, k.h, 3, 0])
+
+        for _ in 0..<4 do glyf.u8s(1)
+
+        glyf.all([0, k.w, 0, -k.w, 0, 0, k.h, 0])
+
+    loca.u32s(glyf.len())
+    cmap.all([0, 1, 3, 10, 0, 12, 12, 0])
+    cmap.u32s(16 + 12 * (n - 1))
+    cmap.u32s(0)
+    cmap.u32s(n - 1)
+
+    // In order of character, which is what a reader searches by; the glyphs are in the order given.
+    var last = -1
+
+    for _ in 1..<n
+        var next = 0
+
+        for i in 1..<n
+            val c = blocks[usize(i - 1)].c
+
+            if c > last && (next == 0 || c < blocks[usize(next - 1)].c) then next = i
+
+        last = blocks[usize(next - 1)].c
+        cmap.u32s(last)
+        cmap.u32s(last)
+        cmap.u32s(next)
+
+    val (head, hhea, maxp) = (out(), out(), out())
+
+    head.all([1, 0, 1, 0, 0, 0, 0x5F0F, 0x3CF5, 0, 1000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1000, 1000, 0, 8, 2, 1, 0])
+    hhea.all([1, 0, 800, -200, 0, 1000, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, n])
+    maxp.all([1, 0, n, 4, 1, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0])
+
+    val tables: Buf[Named] = buf()
+
+    for t in more do tables.push(t)
+
+    for t in [Named("cmap", cmap), Named("glyf", glyf), Named("head", head), Named("hhea", hhea),
+              Named("hmtx", hmtx), Named("loca", loca), Named("maxp", maxp)]
+        tables.push(t)
+
+    val file = out()
+    var at = 12 + 16 * int(tables.len())
+
+    file.all([1, 0, int(tables.len()), 0, 0, 0])
+
+    for t in tables.view()
+        for c in t.tag.bytes do file.b.push(c)
+
+        file.u32s(0)
+        file.u32s(at)
+        file.u32s(t.b.len())
+        at += (t.b.len() + 3) / 4 * 4
+
+    for t in tables.view()
+        for c in t.b.b.view() do file.b.push(c)
+        while file.len() % 4 != 0 do file.u8s(0)
+
+    file.b
+end made
+
+// The faces most tests draw with. `x` is in all of them; `é` is a letter and U+0301 a mark.
+private plain() -> Buf[u8] = made([Block(0x20, 250, 0), Block(0x61, 500, 500), Block(0x65, 500, 500),
+                                  Block(0x78, 500, 500)])
+
+private keep(b: Buf[u8], index: int = 0) -> &FallbackFont = fallback_font(() -> Some(b.view()), index)
+
+private struct Sheet
+    s: &plutovg.Surface
+    c: PlutoCanvas
+
+    // The left and right edge and the top row of the ink, or -1s.
+    ink(*self) -> (int, int, int)
+        val d = self.s.data()
+        val row = usize(self.s.stride())
+        var (left, right, top) = (-1, -1, -1)
+
+        for y in 0..<usize(self.s.height())
+            for x in 0..<usize(self.s.width())
+                if d[y * row + 4 * x + 3] < 128 then continue
+                if top < 0 then top = int(y)
+                if left < 0 || int(x) < left then left = int(x)
+                if int(x) > right then right = int(x)
+
+        (left, right, top)
+    end ink
+end Sheet
+
+private sheet(font: Buf[u8], fallbacks: []const &FallbackFont, bold: Option[&plutovg.Font] = None) -> Sheet
+    val s = plutovg.surface(200, 40).unwrap()
+    var c = pluto_canvas(plutovg.canvas(s).unwrap(), plutovg.font_from_data(font.view()).unwrap(), 20.0, bold,
+                         fallbacks = fallbacks)
+
+    c.ink(0xFFFFFF)
+
+    Sheet(s, c)
+end sheet
+
+private wide(p: *Sheet, t: string) -> int = p.c.text_size(t).w
+
+@test
+private a_missing_character_comes_from_the_first_fallback_that_has_it()
+    val font = plain()
+    var p = sheet(font, [keep(made([Block(0x4E00, 1000, 900)])), keep(made([Block(0x4E00, 700, 900), Block(0x4E01, 800, 900)]))])
+
+    assert_eq(wide(&p, "一"), 20)
+    assert_eq(wide(&p, "丁"), 16)
+    assert_eq(wide(&p, "a一a"), 40)
+    assert_eq(p.c.text_size("一").h, p.c.text_size("a").h, "and the line is no taller")
+
+    p.c.text(Rect(0, 0, 200, 40), "a一")
+    // The ascent is 16 and the character 18 tall: it stands on the same baseline and is cut by the box.
+    assert_eq(p.ink(), (0, 29, 0))
+end a_missing_character_comes_from_the_first_fallback_that_has_it
+
+@test
+private a_word_comes_whole_from_one_face_where_one_has_it()
+    val font = plain()
+    val first = keep(made([Block(0x4E00, 1000, 900)]))
+    var p = sheet(font, [first, keep(made([Block(0x4E00, 700, 900), Block(0x4E01, 800, 900)]))])
+
+    assert_eq(wide(&p, "一丁"), 30, "both from the second")
+    assert_eq(wide(&p, "一 丁"), 20 + 5 + 16, "but a space ends a word")
+    assert_eq(wide(&p, "一一"), 40)
+
+    // Neither has all of it: the one that goes furthest, and then the next.
+    var q = sheet(font, [first, keep(made([Block(0x4E01, 800, 900)]))])
+
+    assert_eq(wide(&q, "一丁"), 36)
+end a_word_comes_whole_from_one_face_where_one_has_it
+
+@test
+private a_fallback_is_read_at_the_first_missing_character_and_once()
+    val font = plain()
+    val b = made([Block(0x4E00, 1000, 900)])
+    val empty = signal(0)
+    val full = signal(0)
+    var p = sheet(font, [fallback_font(() ->
+        empty.set(empty.read() + 1)
+        None), fallback_font(() ->
+        full.set(full.read() + 1)
+        Some(b.view()))])
+
+    p.c.text(Rect(0, 0, 200, 40), "a xe a")
+    wide(&p, "axe")
+    assert_eq(full.read(), 0, "nothing was missing")
+    p.c.text(Rect(0, 0, 200, 40), "一")
+    p.c.text(Rect(0, 0, 200, 40), "丁")
+    wide(&p, "丁一丂")
+    assert_eq((empty.read(), full.read()), (1, 1), "each once, the one with nothing too")
+end a_fallback_is_read_at_the_first_missing_character_and_once
+
+@test
+private a_character_no_face_has_is_the_faces_own_box()
+    val font = plain()
+    var p = sheet(font, [keep(made([Block(0x4E00, 1000, 900)])), keep(buf())])
+    var q = sheet(font, [])
+
+    assert_eq(wide(&p, "丁"), 6)
+    p.c.text(Rect(0, 0, 200, 40), "a丁a")
+    q.c.text(Rect(0, 0, 200, 40), "a丁a")
+    assert(p.s.data() == q.s.data(), "drawn as with no fallback at all")
+end a_character_no_face_has_is_the_faces_own_box
+
+@test
+private a_mark_stays_with_its_letter()
+    val font = plain()
+    val marked = made([Block(0x65, 600, 700), Block(0x301, 0, 0), Block(0x61, 900, 900)])
+    var p = sheet(font, [keep(marked)])
+
+    // The letter is in the text's own face and the mark is not: both come from the one that has both.
+    assert_eq(wide(&p, "e\u{301}"), 12)
+    assert_eq(wide(&p, "ae\u{301}a"), 10 + 12 + 10)
+end a_mark_stays_with_its_letter
+
+@test
+private a_variation_selector_draws_nothing()
+    val font = plain()
+    var p = sheet(font, [keep(made([Block(0x4E00, 1000, 900)]))])
+
+    assert_eq(wide(&p, "a\u{FE0E}"), 10, "on a character the face has")
+    assert_eq(wide(&p, "一\u{FE00}"), 20, "and on one it lacks")
+end a_variation_selector_draws_nothing
+
+@test
+private a_fallback_is_made_bold_and_italic()
+    val font = plain()
+    val spare = keep(made([Block(0x4E00, 500, 500)]))
+
+    for (style, wider) in [(font_style(bold = true), true), (font_style(italic = true), true),
+                           (font_style(), false)]
+        var p = sheet(font, [spare])
+
+        p.c.push_font_style(style)
+        p.c.text(Rect(0, 0, 200, 40), " 一")
+        assert_eq(wide(&p, "一"), 10, "and advances as it did")
+
+        val (left, right, _) = p.ink()
+
+        assert_eq(right - left > 9, wider, s"${style.index()}: ${left} to ${right}")
+end a_fallback_is_made_bold_and_italic
+
+@test
+private text_the_face_has_is_untouched_by_fallbacks()
+    val font = plain()
+    var p = sheet(font, [keep(made([Block(0x61, 900, 900), Block(0x4E00, 1000, 900)]))])
+    var q = sheet(font, [])
+
+    p.c.text(Rect(3, 2, 150, 30), "axe a")
+    q.c.text(Rect(3, 2, 150, 30), "axe a")
+    p.c.text_in(Rect(3, 20, 5, 10), "axe")
+    q.c.text(Rect(3, 20, 5, 10), "axe")
+    assert(p.s.data() == q.s.data())
+end text_the_face_has_is_untouched_by_fallbacks
+
+@test
+private a_foreign_character_is_fitted_to_its_cells()
+    val font = plain()
+    val spare = [keep(made([Block(0x4E00, 1000, 400), Block(0x4E01, 400, 400), Block(0xE0B8, 700, 300)]))]
+    var small = sheet(font, spare)
+
+    // Narrower than its cells: in the middle of them.
+    small.c.text_in(Rect(10, 0, 20, 20), "丁")
+    assert_eq(small.ink(), (16, 23, 8))
+
+    // Wider: as wide as they are, on the same baseline.
+    var large = sheet(font, spare)
+
+    large.c.text_in(Rect(10, 0, 10, 20), "一")
+    assert_eq(large.ink(), (10, 19, 12))
+
+    // A separator fills its cell from edge to edge.
+    var filled = sheet(font, spare)
+
+    filled.c.text_in(Rect(10, 3, 10, 20), "\u{E0B8}")
+    assert_eq(filled.ink(), (10, 19, 3))
+end a_foreign_character_is_fitted_to_its_cells
+
+@test
+private a_powerline_separator_is_drawn_to_its_cell()
+    val font = plain()
+    var p = sheet(font, [keep(made([Block(0xE0B0, 900, 100)]))])
+
+    p.c.text_in(Rect(10, 4, 10, 20), "\u{E0B0}")
+    p.c.text_in(Rect(40, 4, 10, 20), "\u{E0B2}")
+
+    val lit = (x: int, y: int) -> p.s.data()[usize(y) * usize(p.s.stride()) + 4 * usize(x) + 3] > 128
+
+    assert(lit(10, 6) && lit(18, 13) && lit(18, 14) && lit(10, 21) && !lit(18, 5) && !lit(18, 22), "points right")
+    assert(lit(49, 6) && lit(41, 13) && lit(41, 14) && lit(49, 21) && !lit(41, 5) && !lit(41, 22), "points left")
+    assert_eq(wide(&p, "\u{E0B1}"), 12, "and has a width of its own in text")
+end a_powerline_separator_is_drawn_to_its_cell
+
+@test
+private a_private_character_is_looked_for_only_where_the_program_says()
+    val font = plain()
+    val icons = made([Block(0xE700, 1000, 900), Block(0x4E00, 1000, 900)])
+    var chosen = sheet(font, [keep(icons)])
+    var found = sheet(font, [fallback_font(() -> Some(icons.view()), private_use = false)])
+
+    assert_eq((wide(&chosen, "\u{E700}"), wide(&chosen, "一")), (20, 20))
+    assert_eq((wide(&found, "\u{E700}"), wide(&found, "一")), (6, 20), "the box, though it has a sign there")
+end a_private_character_is_looked_for_only_where_the_program_says
+
+@test
+private a_letter_and_its_mark_are_looked_for_as_one_character()
+    val font = plain()
+    var p = sheet(font, [keep(made([Block(0x304B, 1000, 900), Block(0x3099, 1000, 900), Block(0x304C, 900, 900)]))])
+
+    assert_eq(wide(&p, "か\u{3099}"), 18, "が, not か and a mark beside it")
+end a_letter_and_its_mark_are_looked_for_as_one_character
+
+// ## Pictures
+
+// A square of one colour, `n` pixels across, as a PNG.
+private square(n: int, r: f32, g: f32, b: f32) -> Buf[u8]
+    val s = plutovg.surface(n, n).unwrap()
+
+    s.clear(r, g, b)
+    s.png_bytes().unwrap()
+end square
+
+// An `sbix` of one size, 20, with a picture for each glyph after the first.
+private sbix(pictures: []const Buf[u8]) -> Named
+    val o = out()
+
+    o.all([1, 1, 0, 1, 0, 12, 20, 72])
+
+    var at = 4 + 4 * (int(pictures.len) + 2)
+
+    o.u32s(at)
+    o.u32s(at)
+
+    for p in pictures
+        at += 8 + int(p.len())
+        o.u32s(at)
+
+    for p in pictures
+        o.all([0, 0, 0x706E, 0x6720])
+        o.b.extend(p.view())
+
+    Named("sbix", o)
+end sbix
+
+private post(names: []const string) -> Named
+    val o = out()
+
+    o.all([2, 0])
+
+    for _ in 0..<14 do o.u16s(0)
+
+    o.u16s(int(names.len) + 1)
+    o.u16s(0)
+
+    for i in 0..<names.len do o.u16s(258 + int(i))
+
+    for s in names
+        o.u8s(int(s.len))
+        o.b.extend(s.bytes)
+
+    Named("post", o)
+end post
+
+private at_pixel(s: &plutovg.Surface, x: int, y: int) -> (int, int, int)
+    val i = usize(y) * usize(s.stride()) + 4 * usize(x)
+    val d = s.data()
+
+    (int(d[i + 2]), int(d[i + 1]), int(d[i]))
+end at_pixel
+
+private apple() -> Buf[u8] = made([Block(GRIN, 1000, 0), Block(0x1F44B, 1000, 0), Block(0x1F3FB, 1000, 0),
+                                  Block(0x1F1FA, 1000, 0), Block(0x1F1F8, 1000, 0), Block(0x2764, 1000, 0),
+                                  Block(0xF0001, 1000, 0), Block(0xF0002, 1000, 0)],
+                                 [post(["u1F600", "u1F44B.0", "u1F3FB", "u1F1FA", "u1F1F8", "u2764", "u1F44B.1",
+                                        "u1F1FA_u1F1F8"]),
+                                  sbix([square(20, 1.0, 0.0, 0.0), square(20, 1.0, 1.0, 0.0), square(20, 0.0, 0.0, 0.0),
+                                        square(20, 0.0, 0.0, 0.0), square(20, 0.0, 0.0, 0.0), square(20, 1.0, 0.0, 1.0),
+                                        square(20, 0.0, 1.0, 0.0), square(20, 0.0, 0.0, 1.0)])])
+
+@test
+private an_emoji_is_its_picture_in_its_own_colours()
+    val font = plain()
+    var p = sheet(font, [keep(apple())])
+
+    assert_eq(wide(&p, "a😀a"), 40)
+    p.c.text(Rect(0, 0, 200, 40), "a😀")
+    assert_eq(at_pixel(p.s, 20, 10), (255, 0, 0), "red, though the ink is white")
+    assert_eq(at_pixel(p.s, 5, 10), (255, 255, 255), "and the letter before it is not")
+end an_emoji_is_its_picture_in_its_own_colours
+
+@test
+private a_sequence_is_one_picture_where_the_face_has_one()
+    val font = plain()
+    var p = sheet(font, [keep(apple())])
+
+    for (t, want) in [("👋", (255, 255, 0)), ("👋🏻", (0, 255, 0)), ("🇺🇸", (0, 0, 255))]
+        p.s.clear(0.0, 0.0, 0.0)
+        p.c.text(Rect(0, 0, 200, 40), t)
+        assert_eq(wide(&p, t), 20, t)
+        assert_eq(at_pixel(p.s, 10, 10), want, t)
+
+    // One it has no picture of is its parts in a row.
+    assert_eq(wide(&p, "👋\u{200D}😀"), 40)
+    // And a tone it has no picture of is left out.
+    assert_eq(wide(&p, "😀🏻"), 20)
+end a_sequence_is_one_picture_where_the_face_has_one
+
+@test
+private a_selector_chooses_between_the_picture_and_the_letter()
+    val font = plain()
+    val hearts = keep(made([Block(0x2764, 600, 600)]))
+    var p = sheet(font, [hearts, keep(apple())])
+
+    assert_eq(wide(&p, "❤"), 12, "an outline")
+    assert_eq(wide(&p, "❤\u{FE0F}"), 20, "a picture")
+    assert_eq(wide(&p, "❤\u{FE0E}"), 12, "an outline by name")
+
+    // With no outline anywhere, the picture is better than a box.
+    var q = sheet(font, [keep(apple())])
+
+    assert_eq(wide(&q, "❤"), 20)
+end a_selector_chooses_between_the_picture_and_the_letter
+
+// Noto's way: one size in `CBDT`, found through `CBLC`, and sequences by the ligatures of `GSUB`.
+private noto() -> Buf[u8]
+    val (data, index, gsub) = (out(), out(), out())
+    val pictures = [square(136, 1.0, 0.0, 0.0), square(136, 0.0, 1.0, 0.0), square(136, 0.0, 0.0, 1.0)]
+    val offsets: Buf[int] = buf()
+
+    data.all([3, 0])
+
+    for p in pictures
+        offsets.push(data.len() - 4)
+        for v in [136, 136, 0, 101, 136] do data.u8s(v)
+        data.u32s(int(p.len()))
+        data.b.extend(p.view())
+
+    offsets.push(data.len() - 4)
+    index.all([3, 0, 0, 1, 0, 56, 0, 0, 0, 1])
+    while index.len() < 48 do index.u16s(0)
+    index.all([1, 3])
+    for v in [109, 109, 32, 1] do index.u8s(v)
+    // One run of glyphs, 1 to 3, eight bytes on; format 1, small metrics and a PNG.
+    index.all([1, 3, 0, 8, 1, 17, 0, 4])
+    for o in offsets.view() do index.u32s(o)
+
+    // One lookup of one ligature: glyphs 1 and 2 are glyph 3.
+    gsub.all([1, 0, 0, 0, 10, 1, 4, 4, 0, 1, 8, 1, 18, 1, 8, 1, 4, 3, 2, 2, 1, 1, 1])
+
+    made([Block(0x1F1FA, 1200, 0), Block(0x1F1F8, 1200, 0), Block(0xF0001, 1200, 0)],
+         [Named("CBDT", data), Named("CBLC", index), Named("GSUB", gsub)])
+end noto
+
+@test
+private notos_pictures_and_ligatures_are_read()
+    val font = plain()
+    var p = sheet(font, [keep(noto())])
+
+    assert_eq(wide(&p, "🇺🇸"), 24)
+    p.c.text(Rect(0, 0, 200, 40), "🇺🇸")
+    assert_eq(at_pixel(p.s, 12, 10), (0, 0, 255), "the flag, halved to its size without a seam")
+    assert_eq(wide(&p, "🇺"), 24)
+    assert_eq(wide(&p, "🇸🇺"), 48, "a flag it has not is its two letters")
+end notos_pictures_and_ligatures_are_read
+
+// ## Files that are not what they say
+
+@test
+private a_font_cut_short_anywhere_is_survived()
+    val font = plain()
+
+    for whole in [apple(), noto()]
+        var n = 0usize
+
+        while n < whole.len()
+            val part: Buf[u8] = buf()
+
+            part.extend(whole.view()[0..<n])
+
+            tables(part.view(), 0) match
+                None -> ()
+                Some(t) ->
+                    t.glyph(0x1F1FA)
+                    t.advance(3)
+
+                    color_font(t) match
+                        None -> ()
+                        Some(f) ->
+                            var p = sheet(font, [])
+
+                            f.draw(plutovg.canvas(p.s).unwrap(), f.glyphs("🇺🇸"), 0.0, 20.0, 20.0, 1.0)
+
+            n += 37
+end a_font_cut_short_anywhere_is_survived
+
+@test
+private a_face_past_the_end_of_a_file_is_none()
+    val b = plain()
+
+    assert(tables(b.view(), 0).is_some())
+    assert(tables(b.view(), 1).is_none())
+    assert(tables([], 0).is_none())
+end a_face_past_the_end_of_a_file_is_none

@@ -1,0 +1,424 @@
+module sh.sysl.ui
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.text.from_utf8
+import sh.sysl.plutovg
+
+// Colour emoji: a face whose glyphs are pictures.
+//
+// **PlutoVG draws outlines, and these faces have none to draw.** Apple Color Emoji keeps a PNG of
+// every glyph at each of several sizes in its `sbix` table; Noto Color Emoji keeps one size in `CBDT`,
+// found through `CBLC`. Both are PNGs, which PlutoVG decodes and paints as it does any picture.
+// The third kind, layers of outlines and gradients in `COLR`, is not read: a face with only that is
+// one with no pictures, and is passed over for the next.
+//
+// **A sequence is one glyph where the face has one**: a flag, a keycap, a skin tone, people joined
+// with `U+200D`. Noto says which in its `GSUB` ligatures. Apple says it in a state machine and, far
+// more simply, in the glyphs' own names, which are the characters they are for. A joined sequence the
+// face has no glyph for is drawn as its parts side by side, which is what Unicode asks for.
+
+private const JOINER: u32 = 0x200D
+
+// How far below the baseline a picture sits that its file puts exactly on it, as a fraction of the
+// size. A capital stands on the baseline and an emoji is taller than one, so this centres it on them.
+private const DROP: f32 = 0.125
+
+// A glyph's picture, and where it goes: its left edge and its top from the pen, and its size, each
+// as a fraction of the size of the text.
+private struct Inked
+    pixels: &plutovg.Surface
+    left: f32
+    top: f32
+    unit: f32
+end Inked
+
+private[ui] struct ColorFont
+    tables: &Tables
+    private pictures: Map[u64, Option[&Inked]]
+    names: Map[string, usize]
+
+    // Whether the face has a picture for `c` by itself.
+    private[ui] has(&self, c: u32) -> bool = self.tables.glyph(c) != 0
+
+    // The glyphs one cluster is drawn with. Empty where the face has nothing for some part of it.
+    private[ui] glyphs(&self, cluster: string) -> Buf[usize]
+        val out: Buf[usize] = buf()
+        val all: Buf[u32] = buf()
+
+        for c in cluster.chars do all.push(u32(c))
+
+        self.whole(all) match
+            Some(g) ->
+                out.push(g)
+                return out
+            None -> ()
+
+        var part: Buf[u32] = buf()
+
+        for i in 0..all.len()
+            if i < all.len() && all[i] != JOINER
+                part.push(all[i])
+                continue
+
+            self.whole(part) match
+                Some(g) -> out.push(g)
+                None ->
+                    for k in 0..<part.len()
+                        // A tone with no glyph of its own for what it is on is left out rather than drawn
+                        // beside it. A flag nobody has is its two letters.
+                        if k > 0 && (part[k] == 0xFE0F || part[k] >= 0x1F3FB && part[k] <= 0x1F3FF) then continue
+
+                        val g = self.tables.glyph(part[k])
+
+                        if g == 0 then return buf()
+
+                        out.push(g)
+
+            part = buf()
+
+        out
+    end glyphs
+
+    // The one glyph for a whole sequence.
+    private whole(&self, all: Buf[u32]) -> Option[usize]
+        val bare: Buf[u32] = buf()
+
+        for c in all.view() do if c != 0xFE0F then bare.push(c)
+
+        if bare.len() == 0 then return None
+
+        if bare.len() == 1
+            val g = self.tables.glyph(bare[0])
+
+            return if g == 0 then None else Some(g)
+
+        self.named(bare) match
+            Some(g) -> Some(g)
+            None -> self.joined(bare)
+    end whole
+
+    // By name, as Apple's are: `u1F1FA_u1F1F8`, `u1F44B.3` for a tone, `u1F3C3.0.W` for a gender.
+    private named(&self, all: Buf[u32]) -> Option[usize]
+        if self.names.len() == 0 then return None
+
+        var name = ""
+        var tone = ""
+        var sex = ""
+
+        for c in all.view()
+            if c == JOINER then continue
+
+            if c >= 0x1F3FB && c <= 0x1F3FF
+                tone = s"${tone}${c - 0x1F3FA}"
+            elif c == 0x2640 && name != ""
+                sex = ".W"
+            elif c == 0x2642 && name != ""
+                sex = ".M"
+            else
+                name = if name == "" then f"u${c}%04X" else f"${name}_u${c}%04X"
+
+        for t in [tone, "0", "66"]
+            if t == "" || tone != "" && t != tone then continue
+
+            self.names.get(s"${name}.${t}${sex}") match
+                Some(g) -> return Some(g)
+                None -> ()
+
+        if tone != "" then return None
+
+        self.names.get(s"${name}${sex}")
+    end named
+
+    // By the ligatures of `GSUB`, every lookup in turn. `None` unless one glyph is left.
+    private joined(&self, all: Buf[u32]) -> Option[usize]
+        val b = self.tables.b
+        val sub = self.tables.table("GSUB") match
+            Some((at, _)) -> at
+            None -> return None
+        val run: Buf[usize] = buf()
+
+        for c in all.view()
+            val g = self.tables.glyph(c)
+
+            if g == 0 then return None
+
+            run.push(g)
+
+        val list = sub + be16(b, sub + 8)
+
+        for i in 0..<be16(b, list)
+            val look = list + be16(b, list + 2 + 2 * i)
+
+            for k in 0..<be16(b, look + 4)
+                var at = look + be16(b, look + 6 + 2 * k)
+                var kind = be16(b, look)
+
+                // An extension is a ligature table further off than two bytes can say.
+                if kind == 7
+                    kind = be16(b, at + 2)
+                    at += be32(b, at + 4)
+
+                if kind == 4 then ligate(b, at, run)
+
+        if run.len() == 1 then Some(run[0]) else None
+    end joined
+
+    // How far `glyphs` advance at `pt`.
+    private[ui] advance(&self, glyphs: Buf[usize], pt: f32) -> f32
+        var w: f32 = 0.0
+
+        for g in glyphs.view() do w += self.tables.advance(g) * pt
+
+        w
+    end advance
+
+    // Draw `glyphs` from the baseline point `(x, y)`, `scale` device pixels to a point.
+    private[ui] draw(&self, vg: &plutovg.Canvas, glyphs: Buf[usize], x: f32, y: f32, pt: f32, scale: f32)
+        var at = x
+
+        for g in glyphs.view()
+            self.picture(g, pt * scale) match
+                None -> ()
+                Some(p) ->
+                    val w = f32(p.pixels.width())
+                    val h = f32(p.pixels.height())
+
+                    vg.save()
+                    vg.translate(at + p.left * pt, y - p.top * pt)
+                    vg.scale(p.unit * pt, p.unit * pt)
+                    vg.texture(p.pixels)
+                    vg.begin()
+                    vg.rect(0.0, 0.0, w, h)
+                    vg.fill()
+                    vg.restore()
+
+            at += self.tables.advance(g) * pt
+    end draw
+
+    // A glyph's picture for a size of `px` device pixels, decoded once for each size of picture.
+    private picture(&self, g: usize, px: f32) -> Option[&Inked]
+        val strike = if self.tables.table("sbix").is_some() then self.strike(px) else 0usize
+
+        // One size of picture is halved for a smaller size, as PlutoVG looks at four pixels for each
+        // it paints and would miss the rest.
+        var halves = 0usize
+
+        if strike == 0
+            var left: f32 = 109.0
+
+            while left >= 2.0 * px && halves < 4
+                left /= 2.0
+                halves += 1
+
+        val key = (u64(strike) << 3 | u64(halves)) << 16 | u64(g)
+
+        self.pictures.get(key) match
+            Some(known) -> return known
+            None -> ()
+
+        var got = if strike != 0 then self.apple(g, strike) else self.noto(g)
+
+        for _ in 0..<halves
+            got = got match
+                Some(p) -> halved(p.pixels) match
+                    Some(s) -> Some(Inked(s, p.left, p.top, p.unit * 2.0))
+                    None -> Some(p)
+                None -> None
+
+        self.pictures.put(key, got)
+        got
+    end picture
+
+    // Where the smallest set of pictures at least `px` high starts, or the largest there is.
+    private strike(&self, px: f32) -> usize
+        val b = self.tables.b
+        val sbix = self.tables.start("sbix")
+        var best = 0usize
+        var size = 0usize
+
+        for i in 0..<be32(b, sbix + 4)
+            val at = sbix + be32(b, sbix + 8 + 4 * i)
+            val ppem = be16(b, at)
+            val enough = f32(int(ppem)) >= px
+            val had = f32(int(size)) >= px
+
+            if best == 0 || enough && (!had || ppem < size) || !enough && !had && ppem > size
+                best = at
+                size = ppem
+
+        best
+    end strike
+
+    private apple(&self, g: usize, strike: usize) -> Option[&Inked]
+        val b = self.tables.b
+        val ppem = f32(int(be16(b, strike)))
+        val from = strike + be32(b, strike + 4 + 4 * g)
+        val to = strike + be32(b, strike + 8 + 4 * g)
+
+        if ppem <= 0.0 || to <= from + 8 || to > b.len || be32(b, from + 4) != 0x706E6720 then return None
+
+        val s = plutovg.image_from_data(b[from + 8..<to])?
+        val low = f32(signed16(b, from + 2)) / ppem - DROP
+
+        Some(Inked(s, f32(signed16(b, from)) / ppem, low + f32(s.height()) / ppem, 1.0 / ppem))
+    end apple
+
+    // The picture through `CBLC`, whose index says where in `CBDT` each run of glyphs is.
+    private noto(&self, g: usize) -> Option[&Inked]
+        val b = self.tables.b
+        val index = self.tables.table("CBLC")?.0
+        val data = self.tables.table("CBDT")?.0
+        val size = index + 8
+        val list = index + be32(b, size)
+        val ppem = if size + 45 < b.len then f32(int(b[size + 45])) else 0.0f32
+
+        if ppem <= 0.0 || be32(b, index + 4) == 0 then return None
+
+        for i in 0..<be32(b, size + 8)
+            val r = list + 8 * i
+            val first = be16(b, r)
+
+            if g < first || g > be16(b, r + 2) then continue
+
+            val sub = list + be32(b, r + 4)
+            val n = g - first
+            val (from, to) = be16(b, sub) match
+                1 -> (be32(b, sub + 8 + 4 * n), be32(b, sub + 12 + 4 * n))
+                3 -> (be16(b, sub + 8 + 2 * n), be16(b, sub + 10 + 2 * n))
+                _ -> return None
+            val at = data + be32(b, sub + 4) + from
+
+            if to <= from then return None
+
+            // Small metrics are five bytes and big ones eight; the first four are the same.
+            val head = be16(b, sub + 2) match
+                17 -> 5usize
+                18 -> 8usize
+                _ -> return None
+            val n_bytes = be32(b, at + head)
+
+            if at + head + 4 > b.len || n_bytes > b.len - at - head - 4 then return None
+
+            val s = plutovg.image_from_data(b[at + head + 4..<at + head + 4 + n_bytes])?
+
+            return Some(Inked(s, f32(signed8(b, at + 2)) / ppem, f32(signed8(b, at + 3)) / ppem, 1.0 / ppem))
+
+        None
+    end noto
+end ColorFont
+
+// The colour face in `t`, or `None` where it holds no pictures this can read.
+private[ui] color_font(t: &Tables) -> Option[&ColorFont]
+    val apple = t.table("sbix").is_some()
+
+    if !apple && (t.table("CBDT").is_none() || t.table("CBLC").is_none()) then return None
+
+    Some(ColorFont(t, map(), if apple then glyph_names(t) else map()))
+end color_font
+
+// Every glyph's name, from a `post` table that has them.
+private glyph_names(t: &Tables) -> Map[string, usize]
+    val out: Map[string, usize] = map()
+    val b = t.b
+    val (post, len) = t.table("post") match
+        Some(p) -> p
+        None -> return out
+
+    if be32(b, post) != 0x00020000 || post + len > b.len then return out
+
+    val n = be16(b, post + 32)
+    val names: Buf[string] = buf()
+    var at = post + 34 + 2 * n
+
+    while at < post + len
+        val end_at = at + 1 + usize(b[at])
+
+        if end_at > post + len then break
+
+        names.push(from_utf8(b[at + 1..<end_at]) match
+            Ok(s) -> s
+            Err(_) -> "")
+        at = end_at
+
+    // The first 258 are Apple's standard names, none of which is an emoji.
+    for g in 0..<n
+        val i = be16(b, post + 34 + 2 * g)
+
+        if i >= 258 && i - 258 < names.len() then out.put(names[i - 258], g)
+
+    out
+end glyph_names
+
+// Replace, in `run`, every sequence of glyphs the ligature table at `at` has one glyph for.
+private ligate(b: []const u8, at: usize, run: Buf[usize])
+    var i = 0usize
+
+    while i < run.len()
+        covered(b, at + be16(b, at + 2), run[i]) match
+            None -> ()
+            Some(c) ->
+                val set = at + be16(b, at + 6 + 2 * c)
+
+                for k in 0..<be16(b, set)
+                    val lig = set + be16(b, set + 2 + 2 * k)
+                    val n = be16(b, lig + 2)
+
+                    if n < 2 || i + n > run.len() then continue
+
+                    var same = true
+
+                    for j in 1..<n do if be16(b, lig + 2 + 2 * j) != run[i + j] then same = false
+
+                    if same
+                        run[i] = be16(b, lig)
+
+                        for j in i + 1..<run.len() - n + 1 do run[j] = run[j + n - 1]
+                        for _ in 1..<n do run.pop()
+
+                        break
+
+        i += 1
+end ligate
+
+// Which entry of the coverage table at `at` glyph `g` is.
+private covered(b: []const u8, at: usize, g: usize) -> Option[usize]
+    val runs = be16(b, at) == 2
+
+    for i in 0..<be16(b, at + 2)
+        if runs
+            val r = at + 4 + 6 * i
+
+            if g >= be16(b, r) && g <= be16(b, r + 2) then return Some(be16(b, r + 4) + g - be16(b, r))
+        elif be16(b, at + 4 + 2 * i) == g
+            return Some(i)
+
+    None
+end covered
+
+// A picture of half the size, each pixel the mean of the four it stands for. The pixels are
+// premultiplied, so a clear one adds nothing to its neighbour's colour.
+private halved(s: &plutovg.Surface) -> Option[&plutovg.Surface]
+    val w = (s.width() + 1) / 2
+    val h = (s.height() + 1) / 2
+    val out = plutovg.surface(w, h)?
+    val from = s.data()
+    val to = out.data()
+    val row = usize(s.stride())
+    val into = usize(out.stride())
+
+    for y in 0..<usize(h)
+        for x in 0..<usize(w)
+            for k in 0..<4usize
+                var sum = 0
+
+                for (dx, dy) in [(0usize, 0usize), (1usize, 0usize), (0usize, 1usize), (1usize, 1usize)]
+                    val sx = 2 * x + dx
+                    val sy = 2 * y + dy
+
+                    if sx < usize(s.width()) && sy < usize(s.height()) then sum += int(from[sy * row + 4 * sx + k])
+
+                to[y * into + 4 * x + k] = u8(sum / 4)
+
+    Some(out)
+end halved
