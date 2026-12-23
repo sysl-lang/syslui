@@ -771,6 +771,12 @@ before it ticks its clock, so clearing the keys in `tick` throws away the keys o
 be painted; leaving it to the application means the one that forgets repeats every keystroke forever.
 `render` is what every program already calls once a frame, so there is nothing to forget.
 
+**A frame loop need not run when nothing changes.** After a frame, `due()` answers how many seconds from
+then the picture will next change with nothing new having happened: `Some(0.0)` while an animation is on
+its way, the time left before a tooltip appears, or `None` for a picture that stands. A loop that slept
+says so in its next `tick(dt, rested)`, where `dt` is the frame's own step and `rested` the sleep: the sleep
+counts for a tooltip's wait and moves no animation. `sysl-lang/syslui-sdl` is a loop that does this.
+
 **A caret is a `Selection` whose ends are equal**, so there is one notion of position rather than
 two: moving without shift collapses it, moving with shift leaves the anchor, and typing replaces
 whatever lies between. That is also what lets the selection painting and `selected_text` be the same

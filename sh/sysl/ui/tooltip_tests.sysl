@@ -187,6 +187,82 @@ private after_a_pause_the_neighbour_waits_again()
     assert(shows(&c, BETA_TIP), c.dump())
 end after_a_pause_the_neighbour_waits_again
 
+// ### When the picture next changes by itself
+
+@test
+private a_waiting_tip_says_when_it_is_due()
+    var c = recorder()
+    val v = toolbar(signal(0))
+
+    c.point(200, 200)
+    frame(v, &c, 0.016)
+    frame(v, &c, 1.0)
+    assert(c.due().is_none(), "nothing waits under a pointer that is elsewhere")
+
+    c.point(20, 10)
+    frame(v, &c, 0.016)
+    frame(v, &c, 1.0)
+    assert(c.due().is_none(), "a tip that is up stands")
+
+    c.point(200, 200)
+    frame(v, &c, 1.0)
+    frame(v, &c, 1.0)
+    c.point(20, 10)
+    frame(v, &c, 0.016)
+    assert_eq(c.due(), Some(0.0), "the hover is easing")
+
+    // The hover arrives, and what is left is the tip's.
+    frame(v, &c, 0.25)
+    assert_eq(c.due(), Some(TIP_DELAY - 0.25))
+end a_waiting_tip_says_when_it_is_due
+
+@test
+private a_key_leaves_no_tip_waiting()
+    var c = recorder()
+    val v = toolbar(signal(0))
+
+    c.point(20, 10)
+    frame(v, &c, 0.016)
+    frame(v, &c, 0.25)
+    assert(c.due().is_some(), "waiting")
+
+    c.key(press(Key.Escape))
+    frame(v, &c, 0.016)
+    assert(c.due().is_none(), "put away until the pointer leaves")
+end a_key_leaves_no_tip_waiting
+
+@test
+private time_asleep_counts_for_a_tip()
+    var c = recorder()
+    val v = toolbar(signal(0))
+
+    c.point(20, 10)
+    frame(v, &c, 0.016)
+    c.tick(0.016, TIP_DELAY)
+    c.taps.reset()
+    c.ops.clear()
+    render(v, &c, SCREEN)
+    assert(shows(&c, ALPHA_TIP), c.dump())
+end time_asleep_counts_for_a_tip
+
+@test
+private time_asleep_does_not_carry_an_animation()
+    var c = recorder()
+    val r = Rect(0, 0, 10, 10)
+
+    c.phase(r, 0, 0.0, 1.0)
+    c.tick(0.1, 60.0)
+
+    val at = c.phase(r, 0, 1.0, 1.0)
+
+    assert(at > 0.09 && at < 0.11, s"$at")
+    assert_eq(c.due(), Some(0.0))
+
+    c.tick(1.0)
+    assert_eq(c.phase(r, 0, 1.0, 1.0), 1.0)
+    assert(c.due().is_none(), "arrived")
+end time_asleep_does_not_carry_an_animation
+
 // Coming back to the same view after a pause is a new rest, not the old one resumed.
 @test
 private coming_back_after_a_pause_waits_again()
