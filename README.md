@@ -4,7 +4,7 @@ A declarative retained user interface for sysl, for a machine with a heap.
 
 ```
 dependencies {
-  syslui { git = "github.com/sysl-lang/syslui", version = "0.2.10" }
+  syslui { git = "github.com/sysl-lang/syslui", version = "0.3.0" }
 }
 ```
 
@@ -628,12 +628,12 @@ inserts and scrolls to the caret.)
   edit re-highlights its own rows, and the rows below only while the state leaving a row changes — so
   typing inside a line costs one row, and opening a block comment runs no further than the last row
   shown. This package ships `plain_highlighter()`, which colours nothing; a grammar lives elsewhere.
-- **A `Span` is a colour and a style** (since 0.2.13): `Span(from, to, color)` is regular and
+- **A `Span` is a colour and a style** (since 0.3.0): `Span(from, to, color)` is regular and
   `Span(from, to, color, font_style(bold = true))` is not, the style adding to the one the editor is
   drawn in. Every style of a monospaced family, and every one the canvas makes itself, stays on the
   grid. A bold face given with wider letters is measured: the run takes the room its letters take, and
   the caret, the selection and a click go by where they are.
-- **The grid is the face's true advance** (since 0.2.13), which is seldom a whole number of points:
+- **The grid is the face's true advance** (since 0.3.0), which is seldom a whole number of points:
   Menlo's at 13 is 7.83. A column is placed at its number times that, so the caret, the selection and a
   click are on their letter at column 200 as at column 2, and no run is cut to its cells. Give the
   editor a monospaced face; in any other the letters drift from the caret. A character that comes from
@@ -788,7 +788,7 @@ scroll to keep the caret in view, and no further than that takes**, so the text 
 pointer placing the caret in it. Nothing wraps: a long paragraph in an area is one line that scrolls
 sideways, because wrapping means measuring candidate breaks over the whole run on every frame.
 
-### What a field does with the pointer and the keys (since 0.2.13)
+### What a field does with the pointer and the keys (since 0.3.0)
 
 - **The pointer**: a press places the caret, a double takes the word and a triple the line, or all of a
   field; a drag goes on by what the press took, and a press with Shift extends.
@@ -870,7 +870,7 @@ reached them, a `c` for a Ctrl+C no `on_event` had taken; now a chord is a short
 leaves the text as it was. The code editor did that for its shortcut key and does it now for all three
 modifiers.
 
-**On a Mac a field, an area and the code editor answer the system's own Ctrl keys** (since 0.2.13): A and E to the
+**On a Mac a field, an area and the code editor answer the system's own Ctrl keys** (since 0.3.0): A and E to the
 line's ends, F B N P for the arrows (Shift extends), D and H to delete forward and back, K to kill to
 the line's end and, there, the line break, Y to yank it back, T to transpose. Kills in a row are one
 piece of text, and the window holds one, `c.killed()`, so a line killed in a field is yanked into an

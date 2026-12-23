@@ -7,8 +7,8 @@ package {
 }
 
 dependencies {
-  syslui  { git = "github.com/sysl-lang/syslui",  version = "0.2.12" }
-  plutovg { git = "github.com/sysl-lang/plutovg", version = "0.2.9" }
+  syslui  { git = "github.com/sysl-lang/syslui",  version = "0.3.0" }
+  plutovg { git = "github.com/sysl-lang/plutovg", version = "0.2.10" }
 }
 
 requires {
