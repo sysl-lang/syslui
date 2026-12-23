@@ -2,6 +2,7 @@ module sh.sysl.ui
 @tests
 
 import sysl.buf.{Buf, buf}
+import sh.sysl.plutovg
 
 // Ordinary editing in a field and an area: what focus does to the caret, selecting with the pointer and
 // the keys, the clipboard and undo. The rules that depend on the platform take it as an argument; what is
@@ -179,7 +180,7 @@ end another_fields_caret_does_not_scroll_this_one
 
 @test
 private a_double_click_takes_a_word_and_a_drag_from_it_takes_more()
-    val t = signal("one two.three  four")
+    val t = signal("one two:three  four")
     val v = text_field(t, 1)
     var c = recorder()
 
@@ -232,7 +233,153 @@ private the_word_at_a_place()
     assert(word_at("a\n\nb", 2) == at(2), "an empty line has none")
     assert(word_at("", 0) == at(0))
     assert(word_at("a\n", 2) == at(2))
+    assert(word_at("a((b", 1) == Selection(1, 2), "one mark, not the run of them")
+    assert(word_at("a  b", 2) == Selection(1, 3), "but spaces together")
 end the_word_at_a_place
+
+// Every boundary a move by words stops at from the start of `s`, and then from its end.
+private stops(s: string) -> string
+    val bs = boundaries(s)
+    val v = bs.view()
+    var out = ""
+    var i = 0usize
+
+    while i < s.len
+        i = word_right(s, v, i)
+        out += s"$i "
+
+    out += "|"
+
+    while i > 0
+        i = word_left(s, v, i)
+        out += s" $i"
+
+    out
+end stops
+
+// What a double-click takes at each place in `s`, end to end.
+private words_in(s: string) -> string
+    var out = ""
+    var i = 0usize
+
+    while i < s.len
+        val w = word_at(s, i)
+
+        out += s"[${selected_text(s, w)}]"
+
+        // At a line's break it is the word before that is taken.
+        i = if w.hi() > i then w.hi() else i + 1
+
+    out
+end words_in
+
+// **The answers are a Mac's own**, read off an `NSTextView`: `moveWordRight`, `moveWordLeft` and a
+// selection by word.
+@test
+private a_word_is_what_a_mac_says_it_is()
+    assert_eq(stops("foo.bar baz"), "7 11 | 8 0")
+    assert_eq(words_in("foo.bar baz"), "[foo.bar][ ][baz]")
+    assert_eq(stops("foo_bar-baz qux"), "7 11 15 | 12 8 0")
+    assert_eq(stops("don't stop"), "5 10 | 6 0")
+    assert_eq(stops("a.b(c, d) = 3.14;"), "3 5 8 16 17 | 12 7 4 0")
+    assert_eq(words_in("a.b(c, d) = 3.14;"), "[a.b][(][c][,][ ][d][)][ ][=][ ][3.14][;]")
+    assert_eq(stops("http://x.org/a_b?c=1"), "4 12 16 18 20 | 19 17 13 7 0")
+    assert_eq(stops("  two  gaps  "), "5 11 13 | 7 2 0")
+    assert_eq(words_in("  two  gaps  "), "[  ][two][  ][gaps][  ]")
+    assert_eq(stops("x += y_1;"), "1 8 9 | 5 0")
+    assert_eq(stops("one\ntwo three"), "3 7 13 | 8 4 0")
+    assert_eq(words_in("one\ntwo"), "[one][one][two]", "a break is no word, and its line's last is")
+    assert_eq(stops("foo:bar 1,000 a:b"), "3 7 13 15 17 | 16 14 8 4 0")
+    assert_eq(words_in("--flag=val ...  end"), "[-][-][flag][=][val][ ][.][.][.][  ][end]")
+    assert_eq(stops("--flag=val ...  end"), "6 10 19 | 16 7 2 0")
+    assert_eq(words_in("foo. bar"), "[foo][.][ ][bar]")
+    assert_eq(stops("f(x)"), "1 3 4 | 2 0")
+end a_word_is_what_a_mac_says_it_is
+
+@test
+private what_joins_two_letters_joins_nothing_else()
+    assert_eq(words_in("a,b"), "[a][,][b]", "a comma is a number's")
+    assert_eq(words_in("a.1"), "[a][.][1]")
+    assert_eq(words_in(".a"), "[.][a]")
+    assert_eq(words_in("a..b"), "[a][.][.][b]")
+    assert_eq(words_in("_._"), "[_][.][_]")
+    assert_eq(words_in("don\u{2019}t"), "[don\u{2019}t]", "a curly apostrophe too")
+    assert_eq(words_in("\u{201c}hé\u{201d}"), "[\u{201c}][hé][\u{201d}]", "but not the quotes")
+    assert_eq(words_in("a\u{2014}b"), "[a][\u{2014}][b]")
+end what_joins_two_letters_joins_nothing_else
+
+@test
+private a_press_held_still_selects_no_further()
+    val a = text_area(signal("one\ntwo\nthree\nfour\nfive\nsix"), 1)
+    var c = recorder()
+
+    // The third row of three, whose line break takes the caret to the fourth.
+    down(&c, a, LINES, x_at(1), 6 + 32 + 4, 3)
+    assert(c.editing() == Selection(8, 14))
+
+    for _ in 0..<4
+        drag(&c, a, LINES, x_at(1), 6 + 32 + 4)
+
+    assert(c.editing() == Selection(8, 14), "the text moved under the pointer, which did not")
+    drag(&c, a, LINES, x_at(1), 90)
+    drag(&c, a, LINES, x_at(1), 90)
+    assert(c.editing().hi() > 19, "below the box it goes on")
+end a_press_held_still_selects_no_further
+
+@test
+private a_press_the_field_never_saw_takes_a_place()
+    val v = text_field(signal("one two three"), 1)
+    var c = recorder()
+
+    click(&c, v, LINE, x_at(1), 14, 2)
+    assert(c.editing() == Selection(0, 3))
+
+    // The button goes down with nothing painted there, and the field is under it a frame later.
+    c.point(x_at(5), 14, true)
+    c.keys_done()
+    c.point(x_at(5), 14, true)
+    c.take_focus(1)
+    v.paint(&c, LINE)
+    c.keys_done()
+    drag(&c, v, LINE, x_at(8), 14)
+    assert(c.editing() == Selection(5, 8), s"${c.editing().anchor} ${c.editing().head}")
+end a_press_the_field_never_saw_takes_a_place
+
+// On a canvas that keeps nothing every frame would otherwise be the first.
+@test
+private a_canvas_that_keeps_nothing_leaves_the_caret_alone()
+    assert(nothing_written(1, true).here && !nothing_written(1).here)
+
+// **A window that changes its size draws into another surface and is the same window**: the caret, the
+// edits to undo and a press being held are all where they were.
+@test
+private a_canvas_given_another_surface_keeps_what_the_window_had()
+    val face = plutovg.font("/System/Library/Fonts/Supplemental/Arial.ttf") match
+        Some(f) -> f
+        None -> plutovg.font("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf").unwrap()
+    val small = plutovg.surface(200, 40).unwrap()
+    val large = plutovg.surface(400, 40).unwrap()
+    val t = signal("one")
+    val v = text_field(t, 1)
+    var c = pluto_canvas(plutovg.canvas(small).unwrap(), face, 13.0)
+
+    c.take_focus(1)
+    render(v, &c, LINE)
+    c.key(press(Key.End))
+    c.key(typed("!"))
+    render(v, &c, LINE)
+    assert_eq(t.read(), "one!")
+
+    large.clear(0.0, 0.0, 0.0)
+    c.draw_on(plutovg.canvas(large).unwrap())
+    render(v, &c, Rect(200, 0, 200, 28))
+    assert(c.focus() == 1 && c.editing() == at(4), "the keyboard and the caret")
+    assert(large.data()[usize(14 * large.stride() + 300 * 4)] != 0, "and it is drawn on the new one")
+
+    c.key(chord("z"))
+    render(v, &c, Rect(200, 0, 200, 28))
+    assert_eq(t.read(), "one", "with its edits")
+end a_canvas_given_another_surface_keeps_what_the_window_had
 
 @test
 private shift_and_a_press_extends()

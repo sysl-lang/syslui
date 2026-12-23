@@ -142,6 +142,15 @@ struct Editor
     // What Ctrl+K last took out on a Mac: the window's, while a frame's keys are applied.
     private held: Killed = Killed()
 
+    // What a drag extends by -- 1 a character, 2 a word, 3 a row -- what the press took first, and where
+    // the pointer was when the selection was last made to follow it.
+    private unit: int = 1
+    private grip: (Pos, Pos) = (Pos(0, 0), Pos(0, 0))
+    private followed: (int, int) = (0, 0)
+
+    // Where the press that `grip` is of landed, while it is held.
+    private gripped: Option[(int, int)] = None
+
     // Where the caret is shown: brought into view on the next frame.
     reveal(*self) = self.follow = true
 
@@ -208,8 +217,8 @@ struct Editor
 
     // What one key does. **The shortcut key and an arrow go to a line's or the text's ends**, the
     // shortcut key and a letter is one of `A C X V Z`, `Shift` extends, and `Alt` or `Ctrl` with a
-    // left or right arrow moves by words. Tab is two spaces and Enter keeps the indentation of the
-    // line it splits.
+    // left or right arrow moves by words, and with Backspace or Delete takes one out. Tab is two spaces
+    // and Enter keeps the indentation of the line it splits.
     //
     // **On a Mac the system's Ctrl keys are an editor's too**; `system_letter` says which. Ctrl+Y puts
     // back what this editor's Ctrl+K took out, or any other text view's, once a frame has been drawn.
@@ -248,6 +257,7 @@ struct Editor
                 Key.Right -> self.moved(() -> d.go(at.row, LINE_END, p.shift))
                 Key.Up -> self.moved(() -> d.go(0, 0, p.shift))
                 Key.Down -> self.moved(() -> d.go(LINE_END, LINE_END, p.shift))
+                Key.Backspace -> self.moved(() -> d.erase_to_start())
                 _ -> Outcome.Ignored
 
             if bounded != Outcome.Ignored then return bounded
@@ -270,8 +280,8 @@ struct Editor
             Key.PageDown -> self.moved(() -> d.vertical(self.shown, p.shift))
             Key.Home -> self.moved(() -> d.go(at.row, 0, p.shift))
             Key.End -> self.moved(() -> d.go(at.row, LINE_END, p.shift))
-            Key.Backspace -> self.moved(() -> d.erase(-1))
-            Key.Delete -> self.moved(() -> d.erase(1))
+            Key.Backspace -> self.moved(() -> d.erase(-1, p.by_word))
+            Key.Delete -> self.moved(() -> d.erase(1, p.by_word))
             Key.Tab -> self.moved(() -> d.insert("  "))
             Key.Enter -> self.moved(() -> d.insert("\n" + indentation(d.line(at.row), at.col)))
             _ -> Outcome.Ignored
@@ -424,27 +434,46 @@ struct Editor
         c.hit(r, () -> ())
     end frame
 
-    // A drag selects from where it began; a tap places the caret, extending with shift held; and the
+    // A press places the caret, a double takes the word there and a triple the row; with shift held it
+    // extends what was selected instead. A drag goes on from what the press took, and by as much; and the
     // focused editor's keys are applied.
+    //
+    // **What the press took is kept as a place in the text**, so a drag that scrolls the editor still
+    // selects from there. **A pointer held still inside changes nothing**: a caret brought into view moves
+    // the text under it, and following that would select further each frame.
     private pointer(*self, c: *Canvas, inner: Rect, mine: bool)
         val d = self.doc
+        val hit = c.tapped(inner)
 
-        if c.grab(inner, EDITOR_SLOT)
-            val (ox, oy) = c.press_origin()
-            val (px, py) = c.pointer()
-            val to = self.pos_at(px, py)
-
-            if c.modifiers().shift then d.go(to.row, to.col, true)
-            else d.select_range(self.pos_at(ox, oy), to)
-
-            self.follow = true
-        elif c.tapped(inner)
+        if hit
             val (tx, ty) = c.tap_point()
-            val to = self.pos_at(tx, ty)
 
-            d.go(to.row, to.col, c.modifiers().shift)
-            self.follow = true
-        elif mine
+            if c.modifiers().shift
+                self.unit = 1
+                self.grip = (d.anchor(), d.anchor())
+            else
+                self.unit = c.tap_count()
+                self.grip = self.taken(tx, ty)
+
+            self.spread(tx, ty)
+            self.gripped = Some((tx, ty))
+
+        val dragged = c.grab(inner, EDITOR_SLOT)
+
+        if dragged
+            val (px, py) = c.pointer()
+            val (ox, oy) = c.press_origin()
+
+            // A press made before this editor was painted there took a place and nothing more.
+            if self.gripped != Some((ox, oy))
+                self.unit = 1
+                self.grip = self.taken(ox, oy)
+                self.gripped = Some((ox, oy))
+                self.spread(px, py)
+            elif (px, py) != self.followed || !inner.holds(px, py) then self.spread(px, py)
+        else self.gripped = None
+
+        if !dragged && !hit && mine
             self.held = c.killed()
 
             for p in c.keys()
@@ -458,6 +487,41 @@ struct Editor
 
             c.kill(self.held)
     end pointer
+
+    // The selection from what the press took to what is at `(x, y)`, the caret at that end.
+    private spread(*self, x: int, y: int)
+        val (a, b) = self.grip
+        val (from, to) = self.taken(x, y)
+
+        if from.before(a) then self.doc.select_range(b, from)
+        else self.doc.select_range(a, if b.before(to) then to else b)
+
+        self.followed = (x, y)
+        self.follow = true
+    end spread
+
+    // What a press or a drag at `(x, y)` takes: a place between two characters, or the word or the row
+    // there, the row with the break that ends it.
+    private taken(self, x: int, y: int) -> (Pos, Pos)
+        val at = self.pos_at(x, y)
+
+        if self.unit < 2 then return (at, at)
+
+        val s = self.doc.line(at.row)
+
+        if self.unit > 2
+            val whole = at.row + 1 < self.doc.line_count()
+
+            return (Pos(at.row, 0), if whole then Pos(at.row + 1, 0) else Pos(at.row, int(s.len)))
+
+        // **The word is the one under the pointer**, and the nearest place to it may be that word's far side.
+        val start = self.x_of(self.edges(at.row, s), display_column(s, at.col)) - real(self.left) * self.cell
+        val under = at.col > 0 && start > real(x - self.text_x)
+        val col = if under then int(step_left(s, boundaries(s).view(), usize(at.col))) else at.col
+        val word = word_at(s, usize(col))
+
+        (Pos(at.row, int(word.lo())), Pos(at.row, int(word.hi())))
+    end taken
 
     // The wheel, turned in points, scrolls by whole rows and cells.
     private wheel(*self, c: *Canvas, r: Rect)

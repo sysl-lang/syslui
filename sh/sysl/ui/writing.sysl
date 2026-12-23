@@ -49,6 +49,12 @@ struct Writing
     private[ui] unit: int = 1
     private[ui] grip: Selection = nothing_selected()
 
+    // Where the pointer was when the selection was last made to follow it.
+    private[ui] followed: (int, int) = (0, 0)
+
+    // Where the press that `grip` is of landed, while it is held.
+    private[ui] gripped: Option[(int, int)] = None
+
     // The text the edits below lead to. Any other text has none of them.
     private text: string = ""
     private past: Buf[Past] = buf()
@@ -114,8 +120,15 @@ struct Writing
     end redo
 end Writing
 
-// A field that has never had the keyboard.
-private[ui] nothing_written(id: int) -> &Writing = Writing(id)
+// A field that has never had the keyboard, or with `here` one on a canvas that remembers nothing.
+// **There the caret is left alone**: each frame would otherwise look like the first, and select the text
+// again under somebody typing.
+private[ui] nothing_written(id: int, here: bool = false) -> &Writing
+    val w: &Writing = Writing(id)
+
+    w.here = here
+    w
+end nothing_written
 
 // The difference between two texts, `now` being `was` with one run replaced and the caret left after
 // what replaced it, which is how every edit in `edit.sysl` leaves it.

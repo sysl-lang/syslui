@@ -87,7 +87,7 @@ impl View for Field
         // caret in it, which is one frame of the caret being visibly ahead of the letters.
         val w = c.writing(self.id) match
             Some(kept) -> kept
-            None -> nothing_written(self.id)
+            None -> nothing_written(self.id, true)
         val (e, keyed) =
             if mine then typing(c, w, was, r, inner, self.multiline)
             else (Edited(was, nothing_selected()), false)
@@ -217,13 +217,34 @@ private typing(c: *Canvas, w: &Writing, s: string, r: Rect, inner: Rect, multili
             w.grip = taken(c, w, s, inner, multiline, tx, ty)
             out = w.grip
 
+        w.followed = (tx, ty)
+        w.gripped = Some((tx, ty))
+
     // **The grab outlives the pointer leaving the field**, and what it extends is what the press took:
     // a drag after a double-click selects by words.
-    if c.grab(r, FIELD_SLOT)
-        val (px, py) = c.pointer()
+    //
+    // **A pointer held still inside changes nothing.** A caret brought into view moves the text under it,
+    // and following that would select further each frame.
+    val dragged = c.grab(r, FIELD_SLOT)
 
-        out = spanning(w.grip, taken(c, w, s, inner, multiline, px, py))
-    elif !hit
+    if dragged
+        val (px, py) = c.pointer()
+        val (ox, oy) = c.press_origin()
+        val known = w.gripped == Some((ox, oy))
+
+        // A press made before this field was painted there took a place and nothing more.
+        if !known
+            w.unit = 1
+            w.grip = taken(c, w, s, inner, multiline, ox, oy)
+            w.gripped = Some((ox, oy))
+
+        if !known || (px, py) != w.followed || !inner.holds(px, py)
+            out = spanning(w.grip, taken(c, w, s, inner, multiline, px, py))
+            w.followed = (px, py)
+
+    if !dragged then w.gripped = None
+
+    if !dragged && !hit
         var e = Edited(s, sel)
         val rows = rows_in(c, inner)
 

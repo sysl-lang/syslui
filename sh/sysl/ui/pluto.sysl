@@ -101,6 +101,14 @@ struct PlutoCanvas
     // shows. See `Canvas.cursor`.
     shape(*self) -> Cursor = self.shapes.now
 
+    // Draw into `vg` from here on: what a frame loop says when its window has a new size and so a new
+    // surface.
+    //
+    // **Everything else stays**, which is why it is not a new canvas: who has the keyboard, where the
+    // caret is, what each field can undo, a press being held and the animations under way are the
+    // window's, and a window that changed its size is the same window. Said between two frames.
+    draw_on(*self, vg: &plutovg.Canvas) = self.vg = vg
+
     // Where the pointer is, which the frame loop sets once a frame before painting.
     point(*self, x: int, y: int, down: bool)
         self.px = x

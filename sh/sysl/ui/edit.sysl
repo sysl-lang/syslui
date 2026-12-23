@@ -363,14 +363,65 @@ private blank(s: string, bs: []const usize, k: usize) -> bool
     b == u8(' ') || b == u8('\t') || b == u8('\n') || b == u8('\r')
 end blank
 
-// The start of the word to the left: back over any spaces, then back over the word itself.
+// ## What a word is
+//
+// **What a Mac's own text says it is, everywhere**: letters, digits and `_` together, with a full stop or
+// an apostrophe between two letters or two digits part of it, and a comma between two digits. So
+// `foo.bar`, `don't`, `3.14` and `1,000` are each one word, while `foo-bar`, `foo:bar` and `foo.` are not.
+// A move, a delete and a double-click all go by this one rule, so none can disagree with another.
+
+// What a character is to the word it might be in.
+private enum Letter
+    // Neither letter nor digit: a space or a mark.
+    No
+    Alphabetic
+    Digit
+    // `_`, which is of the word and joins nothing to it.
+    Line
+end Letter
+
+// **Past ASCII everything is a letter but general punctuation**, the dashes, curly quotes and ellipsis
+// of U+2010 to U+206F. Telling the rest apart is a table, for `blank`'s reason.
+private letter_at(s: string, bs: []const usize, k: usize) -> Letter
+    val b = s.bytes[bs[k]]
+
+    if (b >= u8('a') && b <= u8('z')) || (b >= u8('A') && b <= u8('Z')) then Letter.Alphabetic
+    elif b >= u8('0') && b <= u8('9') then Letter.Digit
+    elif b == u8('_') then Letter.Line
+    elif b < 0x80 || general_mark(s, bs[k]) then Letter.No
+    else Letter.Alphabetic
+end letter_at
+
+// Whether the character at byte `at` is in U+2010 to U+206F, by the bytes that spell it.
+private general_mark(s: string, at: usize) -> bool
+    val b = s.bytes
+
+    b[at] == 0xe2 && ((b[at + 1] == 0x80 && b[at + 2] >= 0x90) || (b[at + 1] == 0x81 && b[at + 2] <= 0xaf))
+
+// Whether the character starting at boundary `k` is part of a word.
+private in_word(s: string, bs: []const usize, k: usize) -> bool
+    if letter_at(s, bs, k) != Letter.No then return true
+    if k == 0 || k + 2 >= bs.len then return false
+
+    val t = s[bs[k]..<bs[k + 1]]
+    val before = letter_at(s, bs, k - 1)
+
+    if before != letter_at(s, bs, k + 1) then return false
+
+    before match
+        Letter.Alphabetic -> t == "." || t == "'" || t == "\u{2019}"
+        Letter.Digit -> t == "." || t == "'" || t == "\u{2019}" || t == ","
+        _ -> false
+end in_word
+
+// The start of the word to the left: back over whatever is between words, then over the word itself.
 private[ui] word_left(s: string, bs: []const usize, at: usize) -> usize
     var i = slot(bs, at)
 
-    while i > 0 && blank(s, bs, i - 1)
+    while i > 0 && !in_word(s, bs, i - 1)
         i -= 1
 
-    while i > 0 && !blank(s, bs, i - 1)
+    while i > 0 && in_word(s, bs, i - 1)
         i -= 1
 
     bs[i]
@@ -381,30 +432,25 @@ private[ui] word_right(s: string, bs: []const usize, at: usize) -> usize
     val last = bs.len - 1
     var i = slot(bs, at)
 
-    while i < last && blank(s, bs, i)
+    while i < last && !in_word(s, bs, i)
         i += 1
 
-    while i < last && !blank(s, bs, i)
+    while i < last && in_word(s, bs, i)
         i += 1
 
     bs[i]
 end word_right
 
-// What kind of character a double-click takes a run of: a space, a letter or digit, or a mark. A line
-// break is none of them, so no word crosses one.
-private kind_at(s: string, bs: []const usize, k: usize) -> int
-    val b = s.bytes[bs[k]]
-
-    if b == u8('\n') then 0
+// What kind of character a double-click takes a run of: a space, or one of a word. A line break is
+// neither, so no word crosses one, and nor is a mark, which is taken by itself.
+private kind_at(s: string, bs: []const usize, k: usize) -> int =
+    if s.bytes[bs[k]] == u8('\n') then 0
     elif blank(s, bs, k) then 1
-    elif b >= 0x80 || b == u8('_') || (b >= u8('0') && b <= u8('9')) || (b >= u8('a') && b <= u8('z')) ||
-         (b >= u8('A') && b <= u8('Z')) then 2
+    elif in_word(s, bs, k) then 2
     else 3
-end kind_at
 
-// The word the character at `at` is in, which is what a double-click selects: a run of letters and
-// digits, of spaces, or of marks. At a line's end it is the last word of the line, and on an empty line
-// nothing.
+// The word the character at `at` is in, which is what a double-click selects: or the run of spaces, or
+// the one mark. At a line's end it is the last word of the line, and on an empty line nothing.
 private[ui] word_at(s: string, at: usize) -> Selection
     val bs = boundaries(s)
     val v = bs.view()
@@ -419,6 +465,8 @@ private[ui] word_at(s: string, at: usize) -> Selection
     val kind = kind_at(s, v, i)
     var lo = i
     var hi = i + 1
+
+    if kind == 3 then return Selection(v[lo], v[hi])
 
     while lo > 0 && kind_at(s, v, lo - 1) == kind
         lo -= 1

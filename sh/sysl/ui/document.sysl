@@ -213,10 +213,17 @@ struct Document
         self.go(a.row + int(k) - 1, if k == 1 then a.col + int(last.len) else int(last.len))
     end insert
 
-    // Backspace (`direction < 0`) or delete: the selection, or the character beside the caret.
-    erase(*self, direction: int)
-        if self.point == self.mark then self.horizontal(direction, true)
+    // Backspace (`direction < 0`) or delete: the selection, or the character beside the caret, or with
+    // `by_word` the word.
+    erase(*self, direction: int, by_word: bool = false)
+        if self.point == self.mark then self.horizontal(direction, true, by_word)
         self.insert("")
+
+    // Back to the row's start, or at its start the line break before it, or the selection when there is
+    // one: a Mac's ⌘ with Backspace.
+    erase_to_start(*self)
+        if self.point == self.mark && self.point.col > 0 then self.go(self.point.row, 0, true)
+        self.erase(-1)
 
     // From the caret to the end of its row taken out, or at the row's end the line break, or the
     // selection when there is one: a Mac's Ctrl+K. Answers what went, `""` at the end of the text.
