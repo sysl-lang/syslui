@@ -1,6 +1,7 @@
 module sh.sysl.ui
 
 import sysl.buf.{Buf, buf}
+import sysl.math.Float
 
 // A code editor: a `Document` drawn in a grid of cells, with line numbers, and highlighted.
 //
@@ -10,9 +11,13 @@ import sysl.buf.{Buf, buf}
 // and the selection are the document's, so an application holds a `&Document` and edits it directly
 // (an open, a find, a go-to-line) and the editor follows on its next frame.
 //
-// **The grid is the width of an `M`**, and every character takes one cell of it and a tab
+// **The grid is what an `M` advances**, and every character takes one cell of it and a tab
 // `TAB_WIDTH`. That is right in a monospaced face, which is what an application gives a code editor;
 // in any other, the letters drift from the caret.
+//
+// **A cell is not a whole number of points**, because an advance is not: Menlo's at thirteen is 7.83.
+// So a column is placed by multiplying, never by adding rounded cells up, and it is rounded only where
+// it is painted: a letter not at all, and the side of a rectangle to the nearest pixel.
 //
 // **A span's bold or italic is on the same grid where its face is**, which is where it advances as the
 // text around it does -- every style of a monospaced family, and every style the canvas makes itself.
@@ -27,7 +32,7 @@ import sysl.buf.{Buf, buf}
 // comment runs down to the bottom of the screen and no further -- the rest waits until it is shown.
 
 // How wide the caret is drawn.
-private const EDITOR_CARET_W: int = 2
+private const EDITOR_CARET_W: real = 2.0
 
 // Which grabbable thing the editor's selection drag is.
 private const EDITOR_SLOT: int = 12
@@ -52,6 +57,20 @@ enum Outcome derives Eq
 private const ADVANCES: string =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"
 
+// How far apart two styles' `ADVANCES` may be and still be one grid, in points: the last bits of a sum,
+// and faces of one family drawn in different units.
+private const SAME: real = 0.05
+
+// What the cell is measured with. **A hundred and not one**, so that a canvas that answers in whole
+// points is out by a hundredth of one.
+private const CELLS: string =
+    "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM"
+
+// The cell, and how wide `ADVANCES` is in each style that is off the grid, by the style's index.
+private struct Faces derives Eq
+    cell: real
+    own: [4]real
+
 // One row's colours and the states either side of them.
 private struct Shade
     fresh: bool
@@ -60,9 +79,9 @@ private struct Shade
     spans: Buf[Span]
 
     // Where each display column starts, from the text's left edge, on a row with a run that is off the
-    // grid; empty on every other. `measured` says what it was worked out from, and is 0 on the grid.
-    edges: Buf[int] = buf()
-    measured: i64 = 0
+    // grid; empty on every other. `measured` says what it was worked out from, and is `None` on the grid.
+    edges: Buf[real] = buf()
+    measured: Option[Faces] = None
 end Shade
 
 // Bytes `from` to `to` of a row, drawn alike: a span, or what lies between two, which has no colour.
@@ -94,12 +113,12 @@ struct Editor
 
     // A wheel turn smaller than a line, kept until it adds up to one.
     private wheel_y: int
-    private wheel_x: int
+    private wheel_x: real
 
     // The geometry the last frame drew with, which is what a point is read back through.
     private shown: int
     private cols: int
-    private cell: int
+    private cell: real
     private pitch: int
     private text_x: int
     private top_y: int
@@ -172,7 +191,7 @@ struct Editor
         val s = self.doc.line(r)
         val dx = if x < self.text_x then 0 else x - self.text_x
 
-        Pos(r, column_for(s, column_nearest(self.edges(r, s), dx + self.left * self.cell, self.cell)))
+        Pos(r, column_for(s, column_nearest(self.edges(r, s), real(dx) + real(self.left) * self.cell, self.cell)))
     end pos_at
 
     // What one key does. **The shortcut key and an arrow go to a line's or the text's ends**, the
@@ -347,16 +366,19 @@ struct Editor
         val mine = c.focus() == self.id
         val look = c.theme()
         val d = self.doc
-        val m = c.text_size("M")
+        val m = c.text_advance(CELLS) / real(CELLS.len)
+        val h = c.text_size("M").h
 
-        self.cell = if m.w < 1 then 1 else m.w
-        self.pitch = if m.h < 1 then 1 else m.h
+        self.cell = if m < 1.0 then 1.0 else m
+        self.pitch = if h < 1 then 1 else h
 
-        val gutter = (digits(d.line_count()) + 2) * self.cell
+        // **The text starts on a whole point**, where the clip it is cut to does.
+        val gutter = int((real(digits(d.line_count()) + 2) * self.cell).ceil())
         val inner = Rect(r.x + gutter, r.y, r.w - gutter, r.h)
+        val whole = int(real(inner.w) / self.cell)
 
         self.shown = if r.h / self.pitch < 1 then 1 else r.h / self.pitch
-        self.cols = if inner.w / self.cell < 2 then 1 else inner.w / self.cell - 1
+        self.cols = if whole < 2 then 1 else whole - 1
         self.text_x = inner.x
         self.top_y = r.y
 
@@ -429,13 +451,13 @@ struct Editor
         if wx == 0 && wy == 0 then return
 
         self.wheel_y -= wy
-        self.wheel_x -= wx
+        self.wheel_x -= real(wx)
 
         val rows = self.wheel_y / self.pitch
-        val cols = self.wheel_x / self.cell
+        val cols = int(self.wheel_x / self.cell)
 
         self.wheel_y -= rows * self.pitch
-        self.wheel_x -= cols * self.cell
+        self.wheel_x -= real(cols) * self.cell
 
         if rows != 0 || cols != 0 then self.scroll_by(rows, cols)
     end wheel
@@ -456,7 +478,11 @@ struct Editor
         self.settle(c, p.row)
 
         val s = self.doc.line(p.row)
-        val cur = self.x_of(self.edges(p.row, s), display_column(s, p.col)) / self.cell
+        val edges = self.edges(p.row, s)
+        val col = display_column(s, p.col)
+
+        // On the grid the cell is the column itself; dividing back could land a hair under it.
+        val cur = if edges.len() == 0 then col else int(self.x_of(edges, col) / self.cell)
 
         if p.row < self.first then self.first = p.row
         if p.row >= self.first + self.shown then self.first = p.row - self.shown + 1
@@ -477,17 +503,17 @@ struct Editor
 
     // How wide `ADVANCES` is in `style`, or 0 where that is how wide it is in the text around it and
     // the style is on the grid.
-    private advances(self, c: *Canvas, style: FontStyle) -> int
-        if style == font_style() then return 0
+    private advances(self, c: *Canvas, style: FontStyle) -> real
+        if style == font_style() then return 0.0
 
-        val plain = c.text_size(ADVANCES).w
+        val plain = c.text_advance(ADVANCES)
 
         c.push_font_style(self.over(c, style))
 
-        val own = c.text_size(ADVANCES).w
+        val own = c.text_advance(ADVANCES)
 
         c.pop_font_style()
-        if own == plain then 0 else own
+        if own > plain - SAME && own < plain + SAME then 0.0 else own
     end advances
 
     // Row `row`'s edges worked out, if a run of it is off the grid and they were not already worked out
@@ -495,34 +521,36 @@ struct Editor
     private settle(*self, c: *Canvas, row: int)
         val at = usize(row)
         val sh = self.shades[at]
-        var own = [0, 0, 0, 0]
+        var own = [0.0, 0.0, 0.0, 0.0]
+        var off = false
 
         for sp in sh.spans.view()
-            if sp.style != font_style() then own[sp.style.index()] = self.advances(c, sp.style)
+            if sp.style != font_style()
+                val w = self.advances(c, sp.style)
 
-        // **The three widths and the cell, side by side in one number**: none of them is near a hundred
-        // thousand points, so no two sets of faces and sizes come out alike.
-        val wide = (i64(own[3]) * 100000 + i64(own[2])) * 100000 + i64(own[1])
-        val measured = if wide == 0 then 0 else wide * 1000 + i64(self.cell)
+                own[sp.style.index()] = w
+                if w != 0.0 then off = true
+
+        val measured = if off then Some(Faces(self.cell, own)) else None
 
         if measured == sh.measured then return
 
-        val edges = if measured == 0 then buf[int]() else self.edges_of(c, self.doc.line(row), sh.spans)
+        val edges = if off then self.edges_of(c, self.doc.line(row), sh.spans) else buf[real]()
 
         self.shades[at] = Shade(sh.fresh, sh.before, sh.after, sh.spans, edges, measured)
     end settle
 
     // Where each display column of `s` starts, and where the last one ends: a cell each, but for a run
     // off the grid, which is measured as it is drawn.
-    private edges_of(self, c: *Canvas, s: string, spans: Buf[Span]) -> Buf[int]
-        var out: Buf[int] = buf()
-        var x = 0
+    private edges_of(self, c: *Canvas, s: string, spans: Buf[Span]) -> Buf[real]
+        var out: Buf[real] = buf()
+        var x = 0.0
 
-        out.push(0)
+        out.push(0.0)
 
         for r in runs_of(s, spans).view()
             val t = spaced(s, r.from, r.to)
-            val own = self.advances(c, r.style) != 0
+            val own = self.advances(c, r.style) != 0.0
             val b = t.bytes
 
             if own then c.push_font_style(self.over(c, r.style))
@@ -532,7 +560,7 @@ struct Editor
             for i in 1..b.len
                 if i == b.len || starts_char(b, i)
                     k += 1
-                    out.push(x + (if own then c.text_x(t, i) else k * self.cell))
+                    out.push(x + (if own then c.text_advance(t[..<i]) else real(k) * self.cell))
 
             if own then c.pop_font_style()
             x = out[out.len() - 1]
@@ -542,7 +570,7 @@ struct Editor
 
     // Row `row`'s edges, or none where it is on the grid. **Edges of a text the row no longer holds are
     // none either**, which is a row edited since the last frame.
-    private edges(self, row: int, s: string) -> Buf[int]
+    private edges(self, row: int, s: string) -> Buf[real]
         if usize(row) >= self.shades.len() then return buf()
 
         val e = self.shades[usize(row)].edges
@@ -551,12 +579,12 @@ struct Editor
     end edges
 
     // How far display column `col` is from the text's left edge. Past the end of a row it is cells.
-    private x_of(self, edges: Buf[int], col: int) -> int
+    private x_of(self, edges: Buf[real], col: int) -> real
         val n = int(edges.len())
 
-        if n == 0 then col * self.cell
+        if n == 0 then real(col) * self.cell
         elif col < n then edges[usize(col)]
-        else edges[usize(n - 1)] + (col - n + 1) * self.cell
+        else edges[usize(n - 1)] + real(col - n + 1) * self.cell
     end x_of
 
     // The line numbers, right-aligned a cell short of the text, the caret's row's in full ink.
@@ -567,12 +595,11 @@ struct Editor
         for row in self.first..last
             val y = r.y + (row - self.first) * self.pitch
             val num = s"${row + 1}"
-            val w = int(num.len) * self.cell
 
             if row == at then c.fill(Rect(r.x, y, r.w, self.pitch), look.alt)
 
             c.ink(if row == at then look.ink else mix(look.ink, look.ground, NUMBER_DIM))
-            c.text(Rect(r.x + gutter - self.cell - w, y, w, self.pitch), num)
+            c.text_run(real(r.x + gutter) - real(num.len + 1) * self.cell, y, num)
             c.unink()
     end gutter
 
@@ -584,15 +611,13 @@ struct Editor
         val a = d.sel_start()
         val b = d.sel_end()
         val edges = self.edges(row, s)
-        val x0 = self.text_x - self.left * self.cell
+        val x0 = self.origin()
 
         if a != b && row >= a.row && row <= b.row
             val lo = if row == a.row then display_column(s, a.col) else 0
             val hi = if row == b.row then display_column(s, b.col) else display_column(s, int(s.len)) + 1
 
-            val from = self.x_of(edges, lo)
-
-            c.fill(Rect(x0 + from, y, self.x_of(edges, hi) - from, self.pitch), look.selection)
+            c.fill_between(x0 + self.x_of(edges, lo), x0 + self.x_of(edges, hi), y, self.pitch, look.selection)
 
         for r in runs_of(s, self.shades[usize(row)].spans).view()
             self.run(c, s, r, y, edges)
@@ -600,12 +625,16 @@ struct Editor
         if mine && row == d.caret().row
             val x = x0 + self.x_of(edges, display_column(s, d.caret().col))
 
-            c.fill(Rect(x, y, EDITOR_CARET_W, self.pitch), look.ink)
+            c.fill_between(x, x + EDITOR_CARET_W, y, self.pitch, look.ink)
     end row
 
+    // Where display column 0 is, which is left of the text's edge once the editor is scrolled sideways.
+    private origin(self) -> real = real(self.text_x) - real(self.left) * self.cell
+
     // One run of `s`, tabs shown as spaces, cut to the columns on screen. A run of only blanks draws
-    // nothing.
-    private run(*self, c: *Canvas, s: string, r: Run, y: int, edges: Buf[int])
+    // nothing. **It is not cut to the room it advances**, or the last letter of one that leans, or is
+    // wider than its cell, would lose its edge.
+    private run(*self, c: *Canvas, s: string, r: Run, y: int, edges: Buf[real])
         val col = display_column(s, r.from)
         val w = display_column(s, r.to) - col
         val (skip, n) = self.seen(edges, col, w)
@@ -616,11 +645,7 @@ struct Editor
 
         if part.trim().len == 0 then return
 
-        // **A slanted run is given a cell more than it advances**, because text is cut to the rectangle
-        // it is drawn in and the last letter of such a run leans out past where the next one starts.
-        val from = self.x_of(edges, col + skip)
-        val wide = self.x_of(edges, col + skip + n) - from + (if r.style.italic then self.cell else 0)
-        val at = Rect(self.text_x - self.left * self.cell + from, y, wide, self.pitch)
+        val x = self.origin() + self.x_of(edges, col + skip)
         val styled = r.style != font_style()
 
         if styled then c.push_font_style(self.over(c, r.style))
@@ -628,24 +653,24 @@ struct Editor
         r.color match
             Some(k) ->
                 c.ink(k)
-                c.text(at, part)
+                c.text_run(x, y, part)
                 c.unink()
-            None -> c.text(at, part)
+            None -> c.text_run(x, y, part)
 
         if styled then c.pop_font_style()
     end run
 
     // Which of the `w` display columns from `col` on are on screen: how many come before them, and how
     // many there are.
-    private seen(self, edges: Buf[int], col: int, w: int) -> (int, int)
+    private seen(self, edges: Buf[real], col: int, w: int) -> (int, int)
         if edges.len() == 0
             val skip = if self.left > col then self.left - col else 0
             val room = self.left + self.cols + 1 - col - skip
 
             return (skip, if w - skip > room then room else w - skip)
 
-        val lo = self.left * self.cell
-        val hi = (self.left + self.cols + 1) * self.cell
+        val lo = real(self.left) * self.cell
+        val hi = real(self.left + self.cols + 1) * self.cell
         var skip = 0
 
         while skip < w && self.x_of(edges, col + skip + 1) <= lo
@@ -690,7 +715,7 @@ impl View for Editor
 code_editor(doc: &Document, id: int, width: int = 640, rows: int = 24,
             highlighter: &LineHighlighter = plain_highlighter(),
             on_clipboard: &Fn(Outcome) -> unit = o -> ()) -> &Editor =
-    Editor(doc, id, width, rows, highlighter, on_clipboard, 0, 0, true, 0, 0, rows, 1, 8, 16, 0, 0,
+    Editor(doc, id, width, rows, highlighter, on_clipboard, 0, 0, true, 0, 0.0, rows, 1, 8.0, 16, 0, 0,
            buf(), 0, doc.stamp())
 
 // ## Helpers
@@ -722,13 +747,13 @@ private spaced(s: string, from: int, to: int) -> string = s[usize(from)..<usize(
 
 // The display column whose start is nearest `x`, by a row's edges, or by cells of `cell` where it has
 // none. The right-hand one on a tie.
-private column_nearest(edges: Buf[int], x: int, cell: int) -> int
+private column_nearest(edges: Buf[real], x: real, cell: real) -> int
     val n = int(edges.len())
 
-    if n == 0 then return (x + cell / 2) / cell
+    if n == 0 then return int(x / cell + 0.5)
 
     for k in 0..<n - 1
-        if 2 * x < edges[usize(k)] + edges[usize(k + 1)] then return k
+        if 2.0 * x < edges[usize(k)] + edges[usize(k + 1)] then return k
 
     n - 1
 end column_nearest

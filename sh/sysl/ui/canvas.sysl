@@ -1,6 +1,7 @@
 module sh.sysl.ui
 
 import sysl.buf.{Buf, buf}
+import sysl.math.Float
 
 // What a frame is drawn through, and what tells a view how big its text is.
 //
@@ -456,6 +457,32 @@ trait Canvas
     // and its hit list -- once per measurement to avoid a mutation it is entitled to make.
     text_size(*self, s: string) -> Size
 
+    // ## Text and fills placed between points
+    //
+    // **A grid of characters is not a grid of points**: a monospaced face at thirteen points advances
+    // 7.83, and a view that puts column 80 at eighty times a whole number puts it sixty points from the
+    // letter. So such a view measures with `text_advance` and draws with the two under it.
+    //
+    // **The defaults go to the nearest point**, through `text_size`, `text` and `fill`, so a canvas that
+    // has none of these draws what it can and is out by half a point, wherever on the row that is.
+
+    // How far `s` advances, not rounded.
+    text_advance(*self, s: string) -> real = real(self.text_size(s).w)
+
+    // Draw `t` with its left edge at `x` and the top of its line at `y`, cut by nothing but the clips in
+    // force: a letter that leans or reaches outside its own advance is drawn whole.
+    text_run(*self, x: real, y: int, t: string)
+        val s = self.text_size(t)
+
+        self.text(Rect(nearest(x), y, s.w + s.h, s.h), t)
+
+    // Fill from `x0` to `x1` across, and the `h` points from `y` down. **Each side is on a whole device
+    // pixel**, the nearest, so it is crisp, and two fills that share a side meet.
+    fill_between(*self, x0: real, x1: real, y: int, h: int, color: u32)
+        val from = nearest(x0)
+
+        self.fill(Rect(from, y, nearest(x1) - from, h), color)
+
     // Put a picture into `r`, scaled to fill it, with its corners rounded by `radius`.
     //
     // **The default draws nothing**, which is the rule every optional member here follows: a backend
@@ -679,6 +706,10 @@ struct Recorder
     // whose bold is a wider cut; at zero every style advances alike, as a monospaced family's do.
     bold_w: int = 0
 
+    // What a byte advances over and above `char_w`, a part of a point, at the base size. A test sets it to
+    // stand for a face whose advance is not a whole number of points, as most are.
+    part_w: real = 0.0
+
     // The shape the last frame `render` finished asked for under the pointer.
     shape(*self) -> Cursor = self.shapes.now
 
@@ -735,6 +766,15 @@ struct Recorder
     // A metric of the base font at the size in force, rounded to the nearest pixel.
     private scaled(*self, n: int) -> int = int(real(n) * self.font_size() / self.size + 0.5)
 
+    // The size and the style text is in, as a recorded run ends.
+    private dressed(*self) -> string
+        val pt = self.font_size()
+        val cut = self.font_style()
+
+        (if pt == self.size then "" else s" @${pt}") + (if cut.bold then " bold" else "") +
+            (if cut.italic then " italic" else "")
+    end dressed
+
     // A rectangle of the view's, where it lands through the transforms in force.
     private placed(*self, r: Rect) -> Rect = self.xforms.now().rect(r)
 
@@ -763,6 +803,9 @@ impl Pointing for Recorder
 
 // A radius, written only when there is one.
 private radii(radius: int) -> string = if radius == 0 then "" else s" r${radius}"
+
+// The whole number `v` is nearest to, the higher of two as near.
+private nearest(v: real) -> int = int((v + 0.5).floor())
 
 // One step of a path as SVG would spell it, with `R` for a circular arc SVG has no letter for.
 private step_text(s: PathStep) -> string = s match
@@ -801,13 +844,9 @@ impl Canvas for Recorder
     // tree that never asked for a size reads exactly as it did before there were sizes. A style is
     // written the same way, after it.
     text(*self, r: Rect, t: string)
-        val pt = self.font_size()
-        val cut = self.font_style()
         val at = self.placed(r)
 
-        self.ops.push(s"text ${at.x},${at.y} ${at.w}x${at.h} '${t}'" +
-                      (if pt == self.size then "" else s" @${pt}") +
-                      (if cut.bold then " bold" else "") + (if cut.italic then " italic" else ""))
+        self.ops.push(s"text ${at.x},${at.y} ${at.w}x${at.h} '${t}'" + self.dressed())
 
     // **The clip is kept where it lands**, so the stack and every point and rectangle compared with
     // it are in one set of coordinates however the pushes and clips interleave.
@@ -1006,9 +1045,30 @@ impl Canvas for Recorder
     override phase(*self, r: Rect, slot: int, target: real, rate: real) -> real =
         self.anim.at(self.placed(r), slot, target, rate)
 
-    text_size(*self, s: string) -> Size =
-        Size(int(s.len) * self.scaled(self.char_w + (if self.font_style().bold then self.bold_w else 0)),
-             self.scaled(self.line_h))
+    // **The whole points in the advance**, which is what the real canvas answers too.
+    text_size(*self, s: string) -> Size = Size(int(self.text_advance(s)), self.scaled(self.line_h))
+
+    override text_advance(*self, s: string) -> real
+        val whole = self.scaled(self.char_w + (if self.font_style().bold then self.bold_w else 0))
+
+        real(s.len) * (real(whole) + self.part_w * self.font_size() / self.size)
+    end text_advance
+
+    // Recorded as `text` is, in the room it advances. **An `x` between two points is written where it
+    // lands**, to a hundredth, so a test can tell a run in its place from one a rounding away.
+    override text_run(*self, x: real, y: int, t: string)
+        val r = Rect(int(x.floor()), y, int(self.text_advance(t).ceil()), self.scaled(self.line_h))
+
+        if x == x.floor()
+            self.text(r, t)
+            return
+
+        val at = self.placed(r)
+        val now = self.xforms.now()
+        val left = ((x * now.scale + now.dx) * 100.0 + 0.5).floor() / 100.0
+
+        self.ops.push(s"text ${number(left)},${at.y} ${at.w}x${at.h} '${t}'" + self.dressed())
+    end text_run
 
     hit(*self, r: Rect, f: &Fn() -> unit)
         val at = self.placed(r)

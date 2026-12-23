@@ -3,6 +3,7 @@ module sh.sysl.ui
 
 import sh.sysl.plutovg
 import sysl.buf.{Buf, buf}
+import sysl.math.Float
 
 // A code editor's runs in bold and italic, and where the caret, the selection and a click are on a row
 // that has them. The gutter is five cells of eight, so the text starts at 40.
@@ -67,8 +68,8 @@ private a_run_is_drawn_in_its_style_on_the_grid()
     val it = frame_of(styled(document("one two"), 4, 7, ITALIC), 0)
 
     has(it, "text 40,0 32x16 'one '")
-    has(it, "text 72,0 32x16 'two' italic")
-    has(frame_of(styled(document("one two"), 0, 3, FontStyle(true, true)), 0), "text 40,0 32x16 'one' bold italic")
+    has(it, "text 72,0 24x16 'two' italic")
+    has(frame_of(styled(document("one two"), 0, 3, FontStyle(true, true)), 0), "text 40,0 24x16 'one' bold italic")
 end a_run_is_drawn_in_its_style_on_the_grid
 
 // **It adds to the editor's own**, which `.bold()` around it sets.
@@ -77,7 +78,7 @@ private a_style_adds_to_the_one_the_editor_is_in()
     var c = recorder()
 
     styled(document("one two"), 0, 3, ITALIC).bold().paint(&c, R)
-    has(c, "text 40,0 32x16 'one' bold italic")
+    has(c, "text 40,0 24x16 'one' bold italic")
     has(c, "text 64,0 32x16 ' two' bold")
     assert(c.font_style() == font_style(), "nothing is left in force")
 end a_style_adds_to_the_one_the_editor_is_in
@@ -212,7 +213,7 @@ private a_click_and_a_letter_agree_in_a_real_bold()
 
     e.paint(&c, Rect(0, 0, 400, 64))
 
-    val text_x = 5 * c.text_size("M").w
+    val text_x = int((5.0 * c.text_advance("M")).ceil())
 
     c.push_font_style(BOLD)
     for i in 0..8
@@ -230,8 +231,8 @@ private a_made_bold_stays_on_the_grid()
 
     e.paint(&c, Rect(0, 0, 400, 64))
 
-    val m = c.text_size("M").w
+    val m = c.text_advance("M")
 
     for i in 0..7
-        assert_eq(e.pos_at((5 + i) * m, 5).col, i)
+        assert_eq(e.pos_at(int((5.0 * m).ceil() + real(i) * m), 5).col, i)
 end a_made_bold_stays_on_the_grid

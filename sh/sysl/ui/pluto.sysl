@@ -164,6 +164,18 @@ struct PlutoCanvas
         known.len
     end sizing_of
 
+    // How far `s` advances at `at`, measured the first time it is asked for.
+    private advance(*self, at: &Sizing, s: string) -> f32
+        at.widths.get(s) match
+            Some(w) -> return w
+            None -> ()
+
+        val w = self.cuts.advance(self.vg, at.style, s, at.pt)
+
+        at.widths.put(s, w)
+        w
+    end advance
+
     // Set the paint colour from a 0xRRGGBB, which is what every view speaks.
     private use(*self, color: u32)
         self.vg.rgb(fraction(color, 16), fraction(color, 8), fraction(color, 0))
@@ -266,6 +278,30 @@ impl Canvas for PlutoCanvas
         self.cuts.draw(self.vg, at.style, t, f32(r.x), f32(r.y + at.ascent), at.pt)
         self.vg.restore()
     end text
+
+    // Drawn from exactly `x`: the rasterizer places an outline between two pixels as well as on one, and
+    // rounding it would space the letters either side of it unevenly.
+    override text_run(*self, x: real, y: int, t: string)
+        val at = self.now()
+
+        self.vg.save()
+        self.use(self.text_ink())
+        self.cuts.draw(self.vg, at.style, t, f32(x), f32(y + at.ascent), at.pt)
+        self.vg.restore()
+    end text_run
+
+    override fill_between(*self, x0: real, x1: real, y: int, h: int, color: u32)
+        var m: [6]f32
+
+        native.canvas_get_matrix(self.vg.handle, &m[0])
+
+        val (from, to) = (on_pixel(m[..], x0), on_pixel(m[..], x1))
+
+        self.use(color)
+        self.vg.begin()
+        self.vg.rect(f32(from), f32(y), f32(to - from), f32(h))
+        self.vg.fill()
+    end fill_between
 
     // PlutoVG cuts the clip through the matrix in force, so it lands where the drawing does; the stack
     // keeps it where it lands, beside the pointer it is compared with.
@@ -473,15 +509,9 @@ impl Canvas for PlutoCanvas
     text_size(*self, s: string) -> Size
         val at = self.now()
 
-        at.widths.get(s) match
-            Some(w) -> Size(w, at.line_h)
-            None ->
-                val w = int(self.cuts.advance(self.vg, at.style, s, at.pt))
+        Size(int(self.advance(at, s)), at.line_h)
 
-                at.widths.put(s, w)
-
-                Size(w, at.line_h)
-    end text_size
+    override text_advance(*self, s: string) -> real = real(self.advance(self.now(), s))
 
     hit(*self, r: Rect, f: &Fn() -> unit) = self.taps.add(self.placed(r), f)
 
@@ -665,7 +695,7 @@ struct Sizing
     style: FontStyle
     ascent: int
     line_h: int
-    widths: Map[string, int]
+    widths: Map[string, f32]
 
 private sizing(face: &plutovg.Font, pt: f32, style: FontStyle) -> &Sizing
     val m = face.metrics(pt)
@@ -684,6 +714,16 @@ private sizing(face: &plutovg.Font, pt: f32, style: FontStyle) -> &Sizing
 //
 // Named `fraction` rather than `unit`, which is a type conversion.
 fraction(color: u32, shift: u32) -> f32 = f32(int((color >> shift) & 0xFF)) / 255.0
+
+// `x` moved to the nearest edge of a device pixel under the matrix `m`. One that turns or leans has no
+// column of pixels to move to, and `x` is left alone.
+private on_pixel(m: []const f32, x: real) -> real
+    val k = real(m[0])
+
+    if k == 0.0 || m[1] != 0.0 || m[2] != 0.0 then return x
+
+    ((x * k + real(m[4]) + 0.5).floor() - real(m[4])) / k
+end on_pixel
 
 // Where a border of `width` is actually drawn, given the rectangle it was asked for, as
 // `(x, y, w, h)` in points.

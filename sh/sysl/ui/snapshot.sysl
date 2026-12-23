@@ -1,6 +1,7 @@
 module sh.sysl.ui
 
 import sysl.buf.{Buf, buf}
+import sysl.math.Float
 import sysl.text.{Search, StrBuilder, fields, str_builder}
 
 // What is on screen, as text, and where to click to reach any of it.
@@ -606,6 +607,12 @@ impl Canvas for Survey
             Ignored -> ()
     end text
 
+    // Reported in the points the run touches.
+    override text_run(*self, x: real, y: int, t: string)
+        val left = int(x.floor())
+
+        self.text(Rect(left, y, int((x + self.text_advance(t)).ceil()) - left, self.text_size(t).h), t)
+
     override draw_image(*self, r: Rect, img: &Image, radius: int)
         self.drew += 1
 
@@ -681,6 +688,8 @@ impl Canvas for Survey
     override text_x(*self, s: string, at: usize) -> int = self.inner.text_x(s, at)
 
     text_size(*self, s: string) -> Size = self.inner.text_size(s)
+
+    override text_advance(*self, s: string) -> real = self.inner.text_advance(s)
 
     override pixel_scale(*self) -> real = self.inner.pixel_scale()
 

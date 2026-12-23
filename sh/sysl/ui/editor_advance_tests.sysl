@@ -1,0 +1,472 @@
+module sh.sysl.ui
+@tests
+
+import sh.sysl.plutovg
+import sysl.buf.{Buf, buf}
+import sysl.math.Float
+
+// The code editor in a face whose advance is not a whole number of points, which is most of them. The
+// recorder's is Menlo's at thirteen, 7.827, so the gutter of five cells is 39.135 and the text starts
+// at 40.
+
+private const ADVANCE: real = 7.827
+private const TEXT_X: int = 40
+
+private const INK: u32 = 0xC4A0FB
+
+private val WIDE: Rect = Rect(0, 0, 1700, 64)
+
+private val BOLD: FontStyle = FontStyle(true, false)
+
+// The same spans on every row.
+private struct Fixed
+    spans: Buf[Span]
+
+impl LineHighlighter for Fixed
+    initial(*self) -> int = 0
+
+    highlight(*self, line: string, state: int) -> Highlighted = Highlighted(self.spans, 0)
+
+private spanned(d: &Document, spans: Buf[Span]) -> &Editor = code_editor(d, 1, highlighter = Fixed(spans))
+
+private one_span(from: int, to: int, style: FontStyle = font_style()) -> Buf[Span]
+    var out: Buf[Span] = buf()
+
+    out.push(Span(from, to, INK, style))
+    out
+end one_span
+
+private menlo() -> Recorder
+    var c = recorder(char_w = 7)
+
+    c.part_w = 0.827
+    c.take_focus(1)
+    c
+end menlo
+
+private frame_of(e: &Editor, r: Rect = WIDE, bold_w: int = 0) -> Recorder
+    var c = menlo()
+
+    c.bold_w = bold_w
+    e.paint(&c, r)
+    c
+end frame_of
+
+private has(c: &Recorder, line: string) = assert(c.dump().contains(line + "\n"), line + s" in\n${c.dump()}")
+
+// `x` as a recorded run writes it.
+private hundredths(x: real) -> string = number((x * 100.0 + 0.5).floor() / 100.0)
+
+private nearest(x: real) -> int = int((x + 0.5).floor())
+
+private caret_at(c: &Recorder, x: int) = has(c, s"fill ${x},0 2x16 #${dark().ink}")
+
+// ## Where things are
+
+// **A run starts at its column times the advance**, and not at that many rounded cells.
+@test
+private a_run_starts_where_its_column_does()
+    val s = "0123456789".repeat(8) + "then"
+    val c = frame_of(spanned(document(s), one_span(80, 84)))
+
+    has(c, s"text ${hundredths(40.0 + 80.0 * ADVANCE)},0 32x16 'then'")
+    has(c, s"text 40,0 627x16 '${"0123456789".repeat(8)}'")
+end a_run_starts_where_its_column_does
+
+@test
+private the_caret_at_a_long_lines_end_is_after_its_last_letter()
+    val d = document("x".repeat(200))
+    val e = code_editor(d, 1)
+
+    for col in [0, 1, 7, 80, 133, 200]
+        d.go(0, col)
+        caret_at(frame_of(e), nearest(40.0 + real(col) * ADVANCE))
+end the_caret_at_a_long_lines_end_is_after_its_last_letter
+
+@test
+private a_click_lands_on_its_column_however_far_along()
+    val e = code_editor(document("x".repeat(200)), 1)
+
+    frame_of(e)
+    for col in 0..200
+        val x = 40.0 + real(col) * ADVANCE
+
+        assert_eq(e.pos_at(nearest(x), 5).col, col, s"on the boundary before ${col}")
+        if col < 200
+            assert_eq(e.pos_at(int(x + 0.4 * ADVANCE), 5).col, col, s"left of the middle of ${col}")
+            assert_eq(e.pos_at(int((x + 0.6 * ADVANCE).ceil()), 5).col, col + 1, s"right of the middle of ${col}")
+end a_click_lands_on_its_column_however_far_along
+
+// A tap through the canvas, on the far end of a line, and the caret drawn there.
+@test
+private a_tap_at_a_far_column_places_the_caret_under_it()
+    val d = document("x".repeat(200))
+    val e = code_editor(d, 1)
+    var c = menlo()
+    val x = nearest(40.0 + 160.0 * ADVANCE)
+
+    e.paint(&c, WIDE)
+    c.point(x, 5, true)
+    e.paint(&c, WIDE)
+    c.release(x, 5)
+    e.paint(&c, WIDE)
+    assert_eq(d.caret().col, 160)
+    caret_at(frame_of(e), x)
+end a_tap_at_a_far_column_places_the_caret_under_it
+
+@test
+private a_selection_far_along_covers_its_letters()
+    val d = document("x".repeat(120) + "\ny")
+    val e = code_editor(d, 1)
+    val sel = dark().selection
+    val from = nearest(40.0 + 90.0 * ADVANCE)
+
+    d.select_range(Pos(0, 90), Pos(0, 100))
+    has(frame_of(e), s"fill ${from},0 ${nearest(40.0 + 100.0 * ADVANCE) - from}x16 #${sel}")
+    d.select_range(Pos(0, 90), Pos(1, 1))
+
+    val c = frame_of(e)
+
+    has(c, s"fill ${from},0 ${nearest(40.0 + 121.0 * ADVANCE) - from}x16 #${sel}")
+    has(c, s"fill 40,16 8x16 #${sel}")
+end a_selection_far_along_covers_its_letters
+
+// What a find selects is what it marks.
+@test
+private a_find_marks_the_word_it_found()
+    val d = document("x".repeat(100) + "needle")
+    val e = code_editor(d, 1)
+
+    assert(e.find_next("needle"))
+
+    val from = nearest(40.0 + 100.0 * ADVANCE)
+
+    has(frame_of(e), s"fill ${from},0 ${nearest(40.0 + 106.0 * ADVANCE) - from}x16 #${dark().selection}")
+end a_find_marks_the_word_it_found
+
+@test
+private a_tab_stop_is_four_advances()
+    val d = document("\t\t\tx")
+    val e = spanned(d, one_span(3, 4))
+    val x = 40.0 + 12.0 * ADVANCE
+
+    d.go(0, 3)
+
+    val c = frame_of(e)
+
+    has(c, s"text ${hundredths(x)},0 8x16 'x'")
+    caret_at(c, nearest(x))
+    assert_eq(e.pos_at(nearest(x), 5).col, 3)
+    assert_eq(e.pos_at(nearest(40.0 + 8.0 * ADVANCE), 5).col, 2)
+end a_tab_stop_is_four_advances
+
+// The last digit of every number ends a cell short of the text.
+@test
+private line_numbers_end_a_cell_short_of_the_text()
+    val c = frame_of(code_editor(document("a\n".repeat(11)), 1), Rect(0, 0, 400, 200))
+
+    has(c, s"text ${hundredths(40.0 - 2.0 * ADVANCE)},0 8x16 '1'")
+    has(c, s"text ${hundredths(40.0 - 3.0 * ADVANCE)},144 16x16 '10'")
+end line_numbers_end_a_cell_short_of_the_text
+
+// ## Scrolled sideways
+
+@test
+private a_far_caret_is_scrolled_to_and_drawn_inside()
+    val d = document("x".repeat(500))
+    val e = code_editor(d, 1)
+    val r = Rect(0, 0, 340, 64)
+
+    // Three hundred points hold 38 whole cells, and the last is kept for the caret to be seen in.
+    d.go(0, 400)
+    e.reveal()
+
+    val c = frame_of(e, r)
+    val left = e.first_column()
+
+    assert_eq(left, 400 - 37 + 1)
+    caret_at(c, nearest(40.0 + real(400 - left) * ADVANCE))
+    for col in left..left + 37
+        assert_eq(e.pos_at(nearest(40.0 + real(col - left) * ADVANCE), 5).col, col)
+
+    has(c, s"text 40,0 ${int((38.0 * ADVANCE).ceil())}x16 '${"x".repeat(38)}'")
+end a_far_caret_is_scrolled_to_and_drawn_inside
+
+// Turned by a hundred cells' worth of points a little at a time, the text has moved a hundred cells.
+@test
+private the_wheel_turns_points_into_cells()
+    val e = code_editor(document("x".repeat(500)), 1)
+    var c = menlo()
+
+    c.point(100, 10)
+    e.paint(&c, WIDE)
+    for _ in 0..<261
+        c.spin(-3.0, 0.0)
+        e.paint(&c, WIDE)
+
+    assert_eq(e.first_column(), int(783.0 / ADVANCE))
+end the_wheel_turns_points_into_cells
+
+// ## With bold
+
+@test
+private a_bold_of_the_same_advance_stays_on_the_grid()
+    val s = "0123456789".repeat(8) + "then"
+    val d = document(s)
+
+    d.go(0, 84)
+
+    val c = frame_of(spanned(d, one_span(0, 80, BOLD)))
+
+    has(c, s"text ${hundredths(40.0 + 80.0 * ADVANCE)},0 32x16 'then'")
+    caret_at(c, nearest(40.0 + 84.0 * ADVANCE))
+end a_bold_of_the_same_advance_stays_on_the_grid
+
+// Forty letters a point wider each, between regular ones: what follows is forty points on, and a
+// column inside is as far in as its letters are wide.
+@test
+private a_wider_bold_among_regular_runs_is_measured_unrounded()
+    val d = document("x".repeat(100))
+    val e = spanned(d, one_span(20, 60, BOLD))
+    val inside = 40.0 + 20.0 * ADVANCE + 30.0 * (ADVANCE + 1.0)
+    val after = 40.0 + 100.0 * ADVANCE + 40.0
+
+    d.go(0, 50)
+    caret_at(frame_of(e, bold_w = 1), nearest(inside))
+    d.go(0, 100)
+
+    val c = frame_of(e, bold_w = 1)
+
+    caret_at(c, nearest(after))
+    has(c, s"text ${hundredths(40.0 + 20.0 * ADVANCE)},0 354x16 '${"x".repeat(40)}' bold")
+    has(c, s"text ${hundredths(40.0 + 60.0 * ADVANCE + 40.0)},0 314x16 '${"x".repeat(40)}'")
+    assert_eq(e.pos_at(nearest(inside), 5).col, 50)
+    assert_eq(e.pos_at(nearest(after), 5).col, 100)
+end a_wider_bold_among_regular_runs_is_measured_unrounded
+
+// ## A canvas that knows only what it must
+
+// Text and fills written down, measured in the whole points of a face that advances 7.827.
+private struct Plain
+    ops: Buf[string]
+
+impl Canvas for Plain
+    fill(*self, r: Rect, color: u32, radius: int) = self.ops.push(s"fill ${r.x} ${r.w} #${color}")
+
+    stroke(*self, r: Rect, color: u32, width: int, radius: int, dash: int) = ()
+
+    text(*self, r: Rect, t: string) = self.ops.push(s"text ${r.x} ${r.w} '${t}'")
+
+    clip(*self, r: Rect) = ()
+
+    unclip(*self) = ()
+
+    ink(*self, color: u32) = ()
+
+    unink(*self) = ()
+
+    hovered(*self, r: Rect) -> bool = false
+
+    pressed(*self, r: Rect) -> bool = false
+
+    text_size(*self, s: string) -> Size = Size(int(real(s.len) * ADVANCE), 16)
+
+    hit(*self, r: Rect, f: &Fn() -> unit) = ()
+
+    raise_above(*self, v: &View, at: Rect) = ()
+
+    take_overlays(*self) -> Buf[Overlay] = buf()
+end Canvas
+
+// **It is within a point of right**, without having been told that there are parts of one, and a run
+// has more room than it says it needs.
+@test
+private a_canvas_of_whole_points_is_out_by_less_than_one()
+    var c = Plain(buf())
+    val d = document("x".repeat(80) + "then")
+    val e = spanned(d, one_span(80, 84))
+
+    d.select_range(Pos(0, 80), Pos(0, 84))
+    e.paint(&c, WIDE)
+
+    val all = c.ops.view()
+    val x = nearest(40.0 + 80.0 * 7.82)
+
+    assert(all.contains(s"text ${x} 47 'then'"), "the run")
+    assert(all.contains(s"fill ${x} 31 #${dark().selection}"), "the selection")
+    assert_eq(e.pos_at(nearest(40.0 + 80.0 * ADVANCE), 5).col, 80)
+end a_canvas_of_whole_points_is_out_by_less_than_one
+
+// ## In pixels
+
+private face_of(paths: []const string) -> &plutovg.Font
+    for p in paths
+        plutovg.font(p) match
+            Some(f) -> return f
+            None -> ()
+
+    panic("no test font")
+end face_of
+
+private mono() -> &plutovg.Font =
+    face_of(["/System/Library/Fonts/Menlo.ttc", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"])
+
+private argb(s: &plutovg.Surface, x: int, y: int) -> u32
+    val d = s.data()
+    val at = usize(y * s.stride() + x * 4)
+
+    u32(d[at]) | u32(d[at + 1]) << 8 | u32(d[at + 2]) << 16 | u32(d[at + 3]) << 24
+end argb
+
+// `e` painted at `pt` on a surface of `w` by 40 points, `k` pixels to the point.
+private picture(e: &Editor, pt: f32, w: int, k: int, focused: bool) -> &plutovg.Surface
+    val s = plutovg.surface(w * k, 40 * k).unwrap()
+    var c = pluto_canvas(plutovg.canvas(s).unwrap(), mono(), pt)
+
+    c.vg.scale(f32(k), f32(k))
+    if focused then c.take_focus(1)
+    e.paint(&c, Rect(0, 0, w, 40))
+    s
+end picture
+
+private apart(a: u32, b: u32) -> u32
+    var most = 0u32
+
+    for shift in [0u32, 8, 16, 24]
+        val p = (a >> shift) & 0xFF
+        val q = (b >> shift) & 0xFF
+        val d = if p > q then p - q else q - p
+
+        if d > most then most = d
+
+    most
+end apart
+
+// **A row cut into runs looks as it does in one**: every word given a span of the ink it has already
+// changes no pixel by more than the last bits of a sum. A run cut short, or a point out of its place,
+// changes a great many.
+@test
+private a_row_in_runs_is_the_row_in_one()
+    val s = "if there then Wm when jelly fjords wWw() then other mmm; end them"
+    var words: Buf[Span] = buf()
+    var from = 0
+
+    for i in 0..int(s.len)
+        if i == int(s.len) || s.bytes[usize(i)] == u8(' ')
+            words.push(Span(from, i, dark().ink))
+            from = i + 1
+
+    for pt in [12.0f32, 13.0, 14.0]
+        for k in 1..2
+            val whole = picture(code_editor(document(s), 1), pt, 620, k, false)
+            val cut = picture(spanned(document(s), words), pt, 620, k, false)
+            var most = 0u32
+
+            for y in 0..<40 * k
+                for x in 0..<620 * k
+                    val d = apart(argb(whole, x, y), argb(cut, x, y))
+
+                    if d > most then most = d
+
+            assert(most <= 8, s"at ${pt}, scale ${k}: a pixel is ${most} apart")
+end a_row_in_runs_is_the_row_in_one
+
+// **The caret is ink or it is not there**: no pixel of its row is a mixture, wherever its column falls.
+@test
+private the_caret_is_whole_pixels_at_any_column()
+    val d = document(" ".repeat(60))
+    val e = code_editor(d, 1)
+    val ink = dark().ink | 0xFF000000
+    val ground = dark().alt | 0xFF000000
+
+    for k in 1..2
+        for col in [0, 1, 2, 3, 29, 60]
+            d.go(0, col)
+
+            val s = picture(e, 13.0, 600, k, true)
+            var lit = 0
+
+            for x in 45 * k - 10..<600 * k
+                val p = argb(s, x, 2 * k)
+
+                if p == ink then lit += 1
+                else assert(p == ground || p == dark().ground | 0xFF000000, s"col ${col}, scale ${k}: ${x} is ${p}")
+
+            assert_eq(lit, 2 * k, s"col ${col}, scale ${k}")
+end the_caret_is_whole_pixels_at_any_column
+
+// ## The canvas's own three
+
+@test
+private an_advance_is_not_rounded_and_a_size_is()
+    var c = pluto_canvas(plutovg.canvas(plutovg.surface(8, 8).unwrap()).unwrap(), mono(), 13.0)
+    val one = c.text_advance("M")
+
+    assert(one > 7.8 && one < 7.85, s"${one}")
+    assert_eq(c.text_size("M").w, 7)
+
+    val eighty = c.text_advance("M".repeat(80))
+
+    assert(eighty > 80.0 * one - 0.01 && eighty < 80.0 * one + 0.01, s"${eighty}")
+    assert_eq(c.text_size("M".repeat(80)).w, 626)
+end an_advance_is_not_rounded_and_a_size_is
+
+// Half a point is a whole pixel at two to the point, and at one it is rounded. A moved canvas is
+// rounded where it lands.
+@test
+private a_fill_between_points_is_crisp_at_every_scale()
+    for (k, dx, from, to) in [(1, 0.0, 3, 6), (2, 0.0, 5, 11), (2, 0.25, 6, 12), (3, 0.0, 8, 17)]
+        val s = plutovg.surface(24, 6).unwrap()
+        var c = pluto_canvas(plutovg.canvas(s).unwrap(), mono(), 13.0)
+
+        c.vg.scale(f32(k), f32(k))
+        c.push_transform(1.0, dx, 0.0)
+        c.fill_between(2.6, 5.5, 0, 6, 0xFFFFFF)
+        c.pop_transform()
+
+        for x in 0..<24
+            assert_eq(argb(s, x, 2), if x >= from && x < to then 0xFFFFFFFFu32 else 0, s"scale ${k}, moved ${dx}, at ${x}")
+end a_fill_between_points_is_crisp_at_every_scale
+
+// A `W` leaning at forty points reaches past its advance, and `text_run` draws what does.
+@test
+private a_run_is_not_cut_to_its_advance()
+    val s = plutovg.surface(80, 60).unwrap()
+    var c = pluto_canvas(plutovg.canvas(s).unwrap(), mono(), 40.0)
+
+    c.push_font_style(FontStyle(false, true))
+    c.ink(0xFFFFFF)
+    c.text_run(10.0, 0, "W")
+
+    var beyond = false
+
+    for y in 0..<60
+        if argb(s, 11 + int(c.text_advance("W")), y) != 0 then beyond = true
+
+    assert(beyond, "the top of its last stroke")
+end a_run_is_not_cut_to_its_advance
+
+// A run under a transform is recorded where it lands, and one on a whole point as `text` is.
+@test
+private a_recorded_run_says_where_it_lands()
+    var c = menlo()
+
+    c.text_run(10.25, 4, "ab")
+    c.text_run(10.0, 4, "ab")
+    c.push_transform(2.0, 1.0, 0.0)
+    c.text_run(10.25, 4, "ab")
+    c.pop_transform()
+    has(c, "text 10.25,4 16x16 'ab'")
+    has(c, "text 10,4 16x16 'ab'")
+    has(c, "text 21.5,8 32x32 'ab'")
+end a_recorded_run_says_where_it_lands
+
+// A snapshot names the points a run touches.
+@test
+private a_snapshot_finds_a_far_run()
+    var c = menlo()
+    val s = snapshot(spanned(document("x".repeat(80) + "then"), one_span(80, 84)), &c, WIDE)
+    val left = int(40.0 + 80.0 * ADVANCE)
+
+    assert(s.dump().contains(s"[${left},0 ${int((40.0 + 84.0 * ADVANCE).ceil()) - left}x16]"), s.dump())
+end a_snapshot_finds_a_far_run
