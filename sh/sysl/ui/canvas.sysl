@@ -706,10 +706,13 @@ struct Recorder
     key(*self, p: Press) = self.board.press(p)
 
     // Advance the clock by `dt` seconds. Until this is called nothing moves, so a recording made
-    // without it shows the settled appearance.
-    tick(*self, dt: real)
+    // without it shows the settled appearance. `rested` is as `PlutoCanvas.tick` has it.
+    tick(*self, dt: real, rested: real = 0.0)
         self.anim.tick(dt)
-        self.tips.tick(dt)
+        self.tips.tick(dt + rested)
+
+    // When the picture will next change by itself, as `PlutoCanvas.due` answers it.
+    due(*self) -> Option[real] = due_of(&self.anim, &self.tips)
 
     // What was drawn, oldest first, one operation per line.
     dump(self) -> string

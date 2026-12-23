@@ -91,7 +91,17 @@ struct Tips
 
         due
     end rest
+
+    // How many seconds from now a tip will be raised if nothing else happens, or `None` when none is
+    // waiting: no tipped view has the pointer, its tip is up already, or something put it away.
+    due(*self) -> Option[real] =
+        if self.asked && !self.raised && !self.hushed then Some(TIP_DELAY - self.rested) else None
 end Tips
+
+// How many seconds from now a frame painted with nothing new to show would look different: zero while
+// an animation is on its way, the time left on a tooltip's clock, or `None` for a picture that stands
+// until something happens. What a canvas's `due` answers.
+private[ui] due_of(anim: *Phases, tips: *Tips) -> Option[real] = if anim.moving then Some(0.0) else tips.due()
 
 tips() -> Tips = Tips(Rect(0, 0, 0, 0), false, 0.0, false, false, 1_000_000.0, false, EVERYWHERE)
 
