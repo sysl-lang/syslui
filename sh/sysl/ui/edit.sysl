@@ -125,45 +125,45 @@ private[ui] with_kills(s: string, sel: Selection, p: Press, multiline: bool, hel
 
         _ ->
             val out =
-                if chord_of(p, mac) == Some(Chord.SelectAll) then Edited(s, Selection(0, s.len))
+                if chord_of(p, mac) == Some(TextCommand.SelectAll) then Edited(s, Selection(0, s.len))
                 else named(s, sel, meant(p, multiline, mac), multiline)
 
             (out, held.ended())
 end with_kills
 
 // What the shortcut key and a letter ask of any text: a field, an area and the code editor alike.
-private[ui] enum Chord derives Eq
+private[ui] enum TextCommand
     SelectAll
     Copy
     Cut
     Paste
     Undo
     Redo
-end Chord
+end TextCommand
 
 // Which of them a press is, or `None`. **⌘ with A C X V Z, and Shift+Z, on a Mac; elsewhere the same
 // with Ctrl, Ctrl+Y as well, and the older Ctrl+Insert, Shift+Insert and Shift+Delete.**
 //
 // **Alt held is no chord**: AltGr arrives as Ctrl and Alt together on some keyboards, and there it is
 // how a letter is typed.
-private[ui] chord_of(p: Press, mac: bool = COMMAND_IS_CMD) -> Option[Chord]
+private[ui] chord_of(p: Press, mac: bool = COMMAND_IS_CMD) -> Option[TextCommand]
     if p.alt then return None
 
-    if if mac then p.cmd else p.ctrl
+    if if mac then p.cmd && !p.ctrl else p.ctrl && !p.cmd
         p.key match
             Key.Typed(t) -> t.to_lower() match
-                "a" -> return Some(Chord.SelectAll)
-                "c" -> return Some(Chord.Copy)
-                "x" -> return Some(Chord.Cut)
-                "v" -> return Some(Chord.Paste)
-                "z" -> return Some(if p.shift then Chord.Redo else Chord.Undo)
-                "y" if !mac -> return Some(Chord.Redo)
+                "a" -> return Some(TextCommand.SelectAll)
+                "c" -> return Some(TextCommand.Copy)
+                "x" -> return Some(TextCommand.Cut)
+                "v" -> return Some(TextCommand.Paste)
+                "z" -> return Some(if p.shift then TextCommand.Redo else TextCommand.Undo)
+                "y" if !mac -> return Some(TextCommand.Redo)
                 _ -> ()
-            Key.Insert if !mac -> return Some(Chord.Copy)
+            Key.Insert if !mac -> return Some(TextCommand.Copy)
             _ -> ()
     elif !mac && p.shift && !p.cmd
-        if p.key == Key.Insert then return Some(Chord.Paste)
-        if p.key == Key.Delete then return Some(Chord.Cut)
+        if p.key == Key.Insert then return Some(TextCommand.Paste)
+        if p.key == Key.Delete then return Some(TextCommand.Cut)
 
     None
 end chord_of
@@ -173,7 +173,7 @@ end chord_of
 // its ends too**; elsewhere they are nothing there.
 private[ui] meant(p: Press, multiline: bool, mac: bool = COMMAND_IS_CMD) -> Press
     val k = system_key(system_letter(p, mac), p.shift).unwrap_or(p)
-    val whole = key -> press(key, shift = k.shift, ctrl = true)
+    val whole = (key: Key) -> press(key, shift = k.shift, ctrl = true)
 
     k.key match
         Key.Left if k.cmd -> press(Key.Home, shift = k.shift)

@@ -85,9 +85,9 @@ impl View for Field
         // **The keys are applied before anything is drawn, so a frame shows what was just typed.**
         // Waiting for the rebuild the signal write causes would draw the previous text with the new
         // caret in it, which is one frame of the caret being visibly ahead of the letters.
-        val w: &Writing = c.writing(self.id) match
+        val w = c.writing(self.id) match
             Some(kept) -> kept
-            None -> Writing(self.id)
+            None -> nothing_written(self.id)
         val (e, keyed) =
             if mine then typing(c, w, was, r, inner, self.multiline)
             else (Edited(was, nothing_selected()), false)
@@ -249,20 +249,22 @@ private one_key(c: *Canvas, w: &Writing, was: Edited, p: Press, multiline: bool,
     w.goal = None
 
     val done = chord match
-        Some(Chord.Copy) -> Some(taken_to(c, was, false))
-        Some(Chord.Cut) -> Some(taken_to(c, was, true))
-        Some(Chord.Paste) ->
+        Some(TextCommand.Copy) -> Some(taken_to(c, was, false))
+        Some(TextCommand.Cut) -> Some(taken_to(c, was, true))
+        Some(TextCommand.Paste) ->
             val t = pasted(c.clipboard(), multiline)
 
             Some(if t.len == 0 then was else replace(was.text, was.sel, t))
-        Some(Chord.Undo) -> Some(w.undo(was))
-        Some(Chord.Redo) -> Some(w.redo(was))
+        Some(TextCommand.Undo) -> Some(w.undo(was))
+        Some(TextCommand.Redo) -> Some(w.redo(was))
         _ -> None
 
     done match
         Some(e) ->
+            val walked = chord == Some(TextCommand.Undo) || chord == Some(TextCommand.Redo)
+
             c.kill(c.killed().ended())
-            return (e, Doing.Other)
+            return (e, if walked then Doing.Walking else Doing.Other)
         None -> ()
 
     if multiline

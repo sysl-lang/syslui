@@ -11,10 +11,13 @@ import sysl.buf.{Buf, buf}
 // underneath is a field with nothing to undo rather than one that undoes into the wrong text.
 
 // What an edit was, which decides whether the next one is part of it.
-private[ui] enum Doing derives Eq
+private[ui] enum Doing
     Typing
     Erasing
     Other
+
+    // An undo or a redo, which is not an edit of its own.
+    Walking
 end Doing
 
 // One edit: at `at`, `gone` went and `came` came, with `before` selected when it began.
@@ -53,10 +56,12 @@ struct Writing
     private doing: Doing = Doing.Other
 
     // `was` became `now`. **Typing runs together until a new word begins, and so does erasing**, as long
-    // as nothing came between: a caret moved is the end of a run.
+    // as nothing came between: a caret moved is the end of a run, and so is a press.
     private[ui] did(*self, was: Edited, now: Edited, how: Doing)
+        if how == Doing.Walking then return
+
         if was.text == now.text
-            if was.sel != now.sel then self.doing = Doing.Other
+            if was.sel != now.sel || how == Doing.Other then self.doing = Doing.Other
             return
 
         if self.text != was.text
@@ -109,6 +114,9 @@ struct Writing
     end redo
 end Writing
 
+// A field that has never had the keyboard.
+private[ui] nothing_written(id: int) -> &Writing = Writing(id)
+
 // The difference between two texts, `now` being `was` with one run replaced and the caret left after
 // what replaced it, which is how every edit in `edit.sysl` leaves it.
 //
@@ -145,7 +153,7 @@ private join(last: Past, next: Past, how: Doing) -> Option[Past]
                 Some(Past(next.at, next.gone + last.gone, "", last.before))
             elif next.at == last.at then Some(Past(last.at, last.gone + next.gone, "", last.before))
             else None
-        Doing.Other -> None
+        Doing.Other | Doing.Walking -> None
 end join
 
 private ends_blank(s: string) -> bool

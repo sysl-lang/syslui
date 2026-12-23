@@ -33,7 +33,7 @@ private the_motions_are_the_named_keys()
 
     assert(field("hello", at(3), ctrl("a")) == Edited("hello", at(0)))
     assert(field("hello", at(3), ctrl("e")) == Edited("hello", at(5)))
-    assert(field("hello", at(3), ctrl("n")) == Edited("hello", at(3)), "a field has one line")
+    assert(field("hello", at(3), ctrl("n")) == Edited("hello", at(5)), "below a field's one line is its end")
 end the_motions_are_the_named_keys
 
 @test
@@ -99,12 +99,19 @@ private they_are_a_macs_alone_and_ctrls_alone()
     for t in ["a", "e", "k", "f", "b", "n", "p", "d", "h", "t", "y"]
         val was = Edited("a\nbcd\ne", at(4))
 
-        assert(with_kills(was.text, was.sel, ctrl(t), true, Killed("Z"), false).0 == was, "elsewhere: " + t)
+        // Elsewhere Ctrl is the shortcut key, and with A it selects everything.
+        val still = if t == "a" then Edited(was.text, Selection(0, was.text.len)) else was
+
+        assert(with_kills(was.text, was.sel, ctrl(t), true, Killed("Z"), false).0 == still, "elsewhere: " + t)
         assert(with_kills(was.text, was.sel, ctrl(t), true, Killed("Z"), true).0 != was, "on a Mac: " + t)
 
         for p in [press(Key.Typed(t), ctrl = true, alt = true), press(Key.Typed(t), ctrl = true, cmd = true),
-                  press(Key.Typed(t), alt = true), press(Key.Typed(t), cmd = true)]
+                  press(Key.Typed(t), alt = true)]
             assert(with_kills(was.text, was.sel, p, true, Killed("Z"), true).0 == was, "another chord: " + t)
+
+        // ⌘A selects everything.
+        assert(with_kills(was.text, was.sel, press(Key.Typed(t), cmd = true), true, Killed("Z"), true).0 == still,
+               "with Command: " + t)
 
     assert(with_kills("ab", at(1), ctrl("o"), true, Killed("Z"), true).0 == Edited("ab", at(1)), "nor any letter")
 end they_are_a_macs_alone_and_ctrls_alone
@@ -247,10 +254,17 @@ private the_editor_leaves_them_alone_elsewhere()
     val e = code_editor(d, 1)
 
     d.go(1, 1)
-    for t in ["e", "k", "f", "b", "n", "p", "d", "h", "t", "y"]
+    for t in ["e", "k", "f", "b", "n", "p", "d", "h", "t"]
         assert(e.press_on(ctrl(t), false) == Outcome.Ignored, t)
 
     assert_eq(d.text(), "one\ntwo")
+
+    // Ctrl+Y is redo there.
+    d.insert("X")
+    d.undo()
+    assert(e.press_on(ctrl("y"), false) == Outcome.Handled)
+    assert_eq(d.text(), "one\ntXwo")
+    d.undo()
     assert(d.caret() == Pos(1, 1))
     assert(e.press_on(press(Key.Typed("k"), ctrl = true, alt = true), true) == Outcome.Ignored, "nor another chord")
 end the_editor_leaves_them_alone_elsewhere

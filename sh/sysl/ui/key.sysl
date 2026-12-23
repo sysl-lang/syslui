@@ -229,7 +229,7 @@ struct Keyboard
         // time does not grow for ever.
         if self.written.len() >= 64 then self.written.remove(0)
 
-        val made: &Writing = Writing(id)
+        val made = nothing_written(id)
 
         self.written.push(made)
         Some(made)
