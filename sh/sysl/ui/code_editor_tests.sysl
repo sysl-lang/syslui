@@ -454,6 +454,139 @@ private keys_reach_the_focused_editor_through_the_canvas()
     assert_eq(told.read(), "copy hello!")
 end keys_reach_the_focused_editor_through_the_canvas
 
+// The pointer down at a point for the `n`th time, painted and still held. A character is eight points
+// wide, a row sixteen tall, and the text starts after a gutter of five.
+private pressed_at(c: *Recorder, e: &Editor, r: Rect, x: int, y: int, n: int = 1)
+    c.point(x, y, true)
+    c.counted(n)
+    e.paint(c, r)
+    c.keys_done()
+end pressed_at
+
+private held_at(c: *Recorder, e: &Editor, r: Rect, x: int, y: int)
+    c.point(x, y, true)
+    e.paint(c, r)
+    c.keys_done()
+end held_at
+
+@test
+private a_double_click_takes_the_editors_word()
+    val d = document("a foo.bar(baz)\nend")
+    val e = code_editor(d, 1)
+    val r = Rect(0, 0, 300, 64)
+    var c = recorder()
+
+    pressed_at(&c, e, r, 40 + 8 * 4, 5, 2)
+    assert_eq(d.selected(), "foo.bar")
+    assert(d.caret() == Pos(0, 9), "the caret at its end")
+    held_at(&c, e, r, 40 + 8 * 11, 5)
+    assert_eq(d.selected(), "foo.bar(baz", "a drag goes on by words")
+    held_at(&c, e, r, 40 + 2, 5)
+    assert(d.anchor() == Pos(0, 9) && d.caret() == Pos(0, 0), "and back past the word it began in")
+    held_at(&c, e, r, 40 + 8 * 2 + 2, 20)
+    assert_eq(d.selected(), "foo.bar(baz)\nend", "and over rows")
+    c.point(0, 0, false)
+
+    pressed_at(&c, e, r, 40 + 8 * 8 + 6, 5, 2)
+    assert_eq(d.selected(), "foo.bar", "the far half of its last letter")
+    c.point(0, 0, false)
+
+    pressed_at(&c, e, r, 40 + 8 * 9 + 2, 5, 2)
+    assert_eq(d.selected(), "(", "a mark by itself")
+    c.point(0, 0, false)
+
+    pressed_at(&c, e, r, 280, 5, 2)
+    assert_eq(d.selected(), ")", "past the end is the row's last")
+end a_double_click_takes_the_editors_word
+
+@test
+private a_triple_click_takes_the_editors_row()
+    val d = document("one two\nthree\nsix")
+    val e = code_editor(d, 1)
+    val r = Rect(0, 0, 300, 64)
+    var c = recorder()
+
+    pressed_at(&c, e, r, 40 + 10, 5, 3)
+    assert_eq(d.selected(), "one two\n", "with its break")
+    held_at(&c, e, r, 40 + 10, 20)
+    assert_eq(d.selected(), "one two\nthree\n")
+    c.point(0, 0, false)
+
+    pressed_at(&c, e, r, 40 + 10, 40, 3)
+    assert_eq(d.selected(), "six", "the last has none")
+end a_triple_click_takes_the_editors_row
+
+@test
+private shift_and_a_press_extends_the_editors_selection()
+    val d = document("one two three")
+    val e = code_editor(d, 1)
+    val r = Rect(0, 0, 300, 64)
+    var c = recorder()
+
+    pressed_at(&c, e, r, 40 + 8 * 4, 5)
+    c.point(0, 0, false)
+    c.chord.keys = Modifiers(true, false, false, false)
+    pressed_at(&c, e, r, 40 + 8 * 7, 5)
+    assert_eq(d.selected(), "two")
+    held_at(&c, e, r, 40, 5)
+    assert(d.anchor() == Pos(0, 4) && d.caret() == Pos(0, 0), "a drag goes on from the same place")
+end shift_and_a_press_extends_the_editors_selection
+
+// **A drag that scrolls the editor still selects from where it began**, and a pointer held still inside
+// selects no further though the text moves under it.
+@test
+private a_drag_that_scrolls_keeps_its_start()
+    val d = document("r0\nr1\nr2\nr3\nr4\nr5\nr6\nr7")
+    val e = code_editor(d, 1)
+    val r = Rect(0, 0, 300, 48)
+    var c = recorder()
+
+    pressed_at(&c, e, r, 40 + 8, 5)
+
+    for _ in 0..<3
+        held_at(&c, e, r, 40 + 8, 70)
+
+    assert(e.first_row() > 0, "it scrolled")
+    assert(d.anchor() == Pos(0, 1), s"from the first row still, at ${d.anchor().row}")
+    c.point(0, 0, false)
+
+    e.scroll_by(-8, 0)
+
+    // The last row shown, whose break takes the caret to the next.
+    pressed_at(&c, e, r, 40 + 8, 40, 3)
+    assert_eq(e.first_row(), 1, "brought into view")
+
+    for _ in 0..<4
+        held_at(&c, e, r, 40 + 8, 40)
+
+    assert_eq(d.selected(), "r2\n")
+end a_drag_that_scrolls_keeps_its_start
+
+@test
+private the_editor_deletes_by_the_word_and_the_line()
+    val d = document("a foo.bar(baz)\n  end")
+    val e = code_editor(d, 1)
+
+    d.go(0, 9)
+    assert(e.press(press(Key.Backspace, alt = true)) == Outcome.Handled)
+    assert_eq(d.line(0), "a (baz)")
+    e.press(press(Key.Delete, ctrl = true))
+    assert_eq(d.line(0), "a )", "the marks before a word go with it")
+    e.press(press(Key.Backspace, cmd = true))
+    assert_eq(d.line(0), ")", "back to the row's start")
+    d.go(1, 0)
+    e.press(press(Key.Backspace, cmd = true))
+    assert_eq(d.text(), ")  end", "and at its start, the break")
+    d.select_range(Pos(0, 1), Pos(0, 3))
+    e.press(press(Key.Backspace, cmd = true))
+    assert_eq(d.text(), ")end", "a selection goes instead")
+
+    for _ in 0..<5
+        d.undo()
+
+    assert_eq(d.text(), "a foo.bar(baz)\n  end", "each was one edit")
+end the_editor_deletes_by_the_word_and_the_line
+
 @test
 private reveal_line_and_select_range_scroll_and_follow()
     var text = "r0"

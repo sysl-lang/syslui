@@ -1,6 +1,7 @@
 module sh.sysl.ui
 
 import sysl.buf.{Buf, buf}
+import sysl.unicode.graphemes_of
 
 // What a key does to a string and a caret, as a function of nothing else.
 //
@@ -37,6 +38,9 @@ private unchanged(s: string, sel: Selection) -> Edited = Edited(s, sel)
 //
 // **On a Mac the system's own Ctrl keys are here too**; see `with_kills`. The text they kill is lost
 // to a caller of this function, so Ctrl+Y does nothing in it: `apply_all` and a painted field keep it.
+//
+// **The shortcut key and A selects everything; its C, X, V and Z do nothing here**, because a clipboard
+// and what was there before are more than a string and a caret. `writing.sysl` has those.
 apply(s: string, sel: Selection, p: Press, multiline: bool = false) -> Edited =
     with_kills(s, sel, p, multiline, Killed()).0
 
@@ -120,8 +124,67 @@ private[ui] with_kills(s: string, sel: Selection, p: Press, multiline: bool, hel
 
             (out, held.ended())
 
-        letter -> (named(s, sel, system_key(letter, p.shift).unwrap_or(p), multiline), held.ended())
+        _ ->
+            val out =
+                if chord_of(p, mac) == Some(TextCommand.SelectAll) then Edited(s, Selection(0, s.len))
+                else named(s, sel, meant(p, multiline, mac), multiline)
+
+            (out, held.ended())
 end with_kills
+
+// What the shortcut key and a letter ask of any text: a field, an area and the code editor alike.
+private[ui] enum TextCommand
+    SelectAll
+    Copy
+    Cut
+    Paste
+    Undo
+    Redo
+end TextCommand
+
+// Which of them a press is, or `None`. **⌘ with A C X V Z, and Shift+Z, on a Mac; elsewhere the same
+// with Ctrl, Ctrl+Y as well, and the older Ctrl+Insert, Shift+Insert and Shift+Delete.**
+//
+// **Alt held is no chord**: AltGr arrives as Ctrl and Alt together on some keyboards, and there it is
+// how a letter is typed.
+private[ui] chord_of(p: Press, mac: bool = COMMAND_IS_CMD) -> Option[TextCommand]
+    if p.alt then return None
+
+    if if mac then p.cmd && !p.ctrl else p.ctrl && !p.cmd
+        p.key match
+            Key.Typed(t) -> t.to_lower() match
+                "a" -> return Some(TextCommand.SelectAll)
+                "c" -> return Some(TextCommand.Copy)
+                "x" -> return Some(TextCommand.Cut)
+                "v" -> return Some(TextCommand.Paste)
+                "z" -> return Some(if p.shift then TextCommand.Redo else TextCommand.Undo)
+                "y" if !mac -> return Some(TextCommand.Redo)
+                _ -> ()
+            Key.Insert if !mac -> return Some(TextCommand.Copy)
+            _ -> ()
+    elif !mac && p.shift && !p.cmd
+        if p.key == Key.Insert then return Some(TextCommand.Paste)
+        if p.key == Key.Delete then return Some(TextCommand.Cut)
+
+    None
+end chord_of
+
+// The key a press stands for in a field or an area: a Mac's Ctrl letter is the key it names, and ⌘ with
+// an arrow goes to the ends of the line, or up and down of the text. **In a Mac's field Up and Down are
+// its ends too**; elsewhere they are nothing there.
+private[ui] meant(p: Press, multiline: bool, mac: bool = COMMAND_IS_CMD) -> Press
+    val k = system_key(system_letter(p, mac), p.shift).unwrap_or(p)
+    val whole = (key: Key) -> press(key, shift = k.shift, ctrl = true)
+
+    k.key match
+        Key.Left if k.cmd -> press(Key.Home, shift = k.shift)
+        Key.Right if k.cmd -> press(Key.End, shift = k.shift)
+        Key.Up if k.cmd || (mac && !multiline) -> whole(Key.Home)
+        Key.Down if k.cmd || (mac && !multiline) -> whole(Key.End)
+        Key.Home if k.cmd -> whole(Key.Home)
+        Key.End if k.cmd -> whole(Key.End)
+        _ -> k
+end meant
 
 // The two characters Ctrl+T swaps, as where the first starts, where the second does and where it ends:
 // the ones either side of the caret, or the two before it at the end of a line. `None` where the line
@@ -130,10 +193,9 @@ private[ui] pair_at(s: string, at: usize) -> Option[(usize, usize, usize)]
     val bs = boundaries(s)
     val v = bs.view()
     val i = slot(v, at)
-    val b = s.bytes
-    val next = if v[i] >= s.len || b[v[i]] == u8('\n') then i else i + 1
+    val next = if v[i] >= s.len || breaks(s, v[i]) then i else i + 1
 
-    if next < 2 || b[v[next - 2]] == u8('\n') || b[v[next - 1]] == u8('\n') then None
+    if next < 2 || breaks(s, v[next - 2]) || breaks(s, v[next - 1]) then None
     else Some((v[next - 2], v[next - 1], v[next]))
 end pair_at
 
@@ -151,13 +213,26 @@ private named(s: string, sel: Selection, p: Press, multiline: bool) -> Edited
         // **Backspace with something selected deletes the selection and nothing more**, which is the
         // rule people expect and also the one that keeps a delete from ever needing to look at a
         // character boundary: the ends of a selection are already on them.
+        //
+        // **With Alt or Ctrl it is the word beside the caret that goes, and with ⌘ the line up to it**,
+        // or at a line's start the break before it.
         Key.Backspace ->
             if !sel.empty() then replace(s, sel, "")
-            else replace(s, Selection(step_left(s, v, sel.head), sel.head), "")
+            else
+                val start = if multiline then line_start(s, sel.head) else 0
+                val to =
+                    if p.cmd && start < sel.head then start
+                    elif p.by_word then word_left(s, v, sel.head)
+                    else step_left(s, v, sel.head)
+
+                replace(s, Selection(to, sel.head), "")
 
         Key.Delete ->
             if !sel.empty() then replace(s, sel, "")
-            else replace(s, Selection(sel.head, step_right(s, v, sel.head)), "")
+            else
+                val to = if p.by_word then word_right(s, v, sel.head) else step_right(s, v, sel.head)
+
+                replace(s, Selection(sel.head, to), "")
 
         // **A left arrow over a selection collapses to its left-hand end rather than moving**, which
         // is why this is not simply `step_left`: a person who has selected a word and presses left
@@ -219,7 +294,7 @@ end all_with_kills
 // outlives the run it was made in, and a rebuild can shorten the text under one that nothing has
 // cleared. An edit that sliced past the end would be a crash arriving one frame after the change
 // that caused it.
-private replace(s: string, sel: Selection, ins: string) -> Edited
+private[ui] replace(s: string, sel: Selection, ins: string) -> Edited
     val n = s.len
     val lo = if sel.lo() > n then n else sel.lo()
     val hi = if sel.hi() > n then n else sel.hi()
@@ -234,23 +309,31 @@ private moved(s: string, sel: Selection, to: usize, shift: bool) -> Edited =
 
 // Where each character starts, and the end of the string after them.
 //
-// **A continuation byte is one whose top two bits are `10`**, so a boundary is every byte that is
-// not one. That is the whole of UTF-8 that this file needs to know, it is a single pass, and it
-// answers every question below with an index rather than with arithmetic on offsets.
+// **A character is what a reader counts as one** (`sysl.unicode.graphemes_of`): a letter with the accents
+// written after it, an emoji joined of several, a CRLF. So no arrow stops inside one, and Backspace takes a
+// letter and its accent together, which is a Mac's rule. It is a single pass, and it answers every question
+// below with an index rather than with arithmetic on offsets.
 //
 // **This and the steps below are module-wide** because `document.sysl` moves a caret within one of
 // its rows by exactly these rules: an editor's row is an area's line, and a second copy of the walk
 // would be a second place for a character to be cut in half.
 private[ui] boundaries(s: string) -> Buf[usize]
     var bs: Buf[usize] = buf()
-    val b = s.bytes
+    var at = 0usize
 
-    for i in 0..<b.len
-        if (b[i] & 0xC0) != 0x80 then bs.push(i)
+    for g in graphemes_of(s.bytes)
+        bs.push(at)
+        at += g.len
 
     bs.push(s.len)
     bs
 end boundaries
+
+// Whether the character at byte `at` is a line break, a CRLF being one too.
+private breaks(s: string, at: usize) -> bool
+    val b = s.bytes
+
+    b[at] == u8('\n') || (b[at] == u8('\r') && at + 1 < b.len && b[at + 1] == u8('\n'))
 
 // Which boundary `at` is, or the one before it if a stale offset has landed inside a character.
 private[ui] slot(bs: []const usize, at: usize) -> usize
@@ -262,11 +345,12 @@ private[ui] slot(bs: []const usize, at: usize) -> usize
     i
 end slot
 
-// The boundary before `at`, and the one after it. Both stop at the ends rather than wrapping.
+// The boundary before `at`, and the one after it. Both stop at the ends rather than wrapping. An offset
+// inside a character has that character's own start and end either side of it.
 private[ui] step_left(s: string, bs: []const usize, at: usize) -> usize
     val i = slot(bs, at)
 
-    if i == 0 then 0usize else bs[i - 1]
+    if bs[i] < at || i == 0 then bs[i] else bs[i - 1]
 end step_left
 
 private[ui] step_right(s: string, bs: []const usize, at: usize) -> usize
@@ -288,14 +372,65 @@ private blank(s: string, bs: []const usize, k: usize) -> bool
     b == u8(' ') || b == u8('\t') || b == u8('\n') || b == u8('\r')
 end blank
 
-// The start of the word to the left: back over any spaces, then back over the word itself.
+// ## What a word is
+//
+// **What a Mac's own text says it is, everywhere**: letters, digits and `_` together, with a full stop or
+// an apostrophe between two letters or two digits part of it, and a comma between two digits. So
+// `foo.bar`, `don't`, `3.14` and `1,000` are each one word, while `foo-bar`, `foo:bar` and `foo.` are not.
+// A move, a delete and a double-click all go by this one rule, so none can disagree with another.
+
+// What a character is to the word it might be in.
+private enum Letter
+    // Neither letter nor digit: a space or a mark.
+    No
+    Alphabetic
+    Digit
+    // `_`, which is of the word and joins nothing to it.
+    Line
+end Letter
+
+// **Past ASCII everything is a letter but general punctuation**, the dashes, curly quotes and ellipsis
+// of U+2010 to U+206F. Telling the rest apart is a table, for `blank`'s reason.
+private letter_at(s: string, bs: []const usize, k: usize) -> Letter
+    val b = s.bytes[bs[k]]
+
+    if (b >= u8('a') && b <= u8('z')) || (b >= u8('A') && b <= u8('Z')) then Letter.Alphabetic
+    elif b >= u8('0') && b <= u8('9') then Letter.Digit
+    elif b == u8('_') then Letter.Line
+    elif b < 0x80 || general_mark(s, bs[k]) then Letter.No
+    else Letter.Alphabetic
+end letter_at
+
+// Whether the character at byte `at` is in U+2010 to U+206F, by the bytes that spell it.
+private general_mark(s: string, at: usize) -> bool
+    val b = s.bytes
+
+    b[at] == 0xe2 && ((b[at + 1] == 0x80 && b[at + 2] >= 0x90) || (b[at + 1] == 0x81 && b[at + 2] <= 0xaf))
+
+// Whether the character starting at boundary `k` is part of a word.
+private in_word(s: string, bs: []const usize, k: usize) -> bool
+    if letter_at(s, bs, k) != Letter.No then return true
+    if k == 0 || k + 2 >= bs.len then return false
+
+    val t = s[bs[k]..<bs[k + 1]]
+    val before = letter_at(s, bs, k - 1)
+
+    if before != letter_at(s, bs, k + 1) then return false
+
+    before match
+        Letter.Alphabetic -> t == "." || t == "'" || t == "\u{2019}"
+        Letter.Digit -> t == "." || t == "'" || t == "\u{2019}" || t == ","
+        _ -> false
+end in_word
+
+// The start of the word to the left: back over whatever is between words, then over the word itself.
 private[ui] word_left(s: string, bs: []const usize, at: usize) -> usize
     var i = slot(bs, at)
 
-    while i > 0 && blank(s, bs, i - 1)
+    while i > 0 && !in_word(s, bs, i - 1)
         i -= 1
 
-    while i > 0 && !blank(s, bs, i - 1)
+    while i > 0 && in_word(s, bs, i - 1)
         i -= 1
 
     bs[i]
@@ -306,14 +441,57 @@ private[ui] word_right(s: string, bs: []const usize, at: usize) -> usize
     val last = bs.len - 1
     var i = slot(bs, at)
 
-    while i < last && blank(s, bs, i)
+    while i < last && !in_word(s, bs, i)
         i += 1
 
-    while i < last && !blank(s, bs, i)
+    while i < last && in_word(s, bs, i)
         i += 1
 
     bs[i]
 end word_right
+
+// What kind of character a double-click takes a run of: a space, or one of a word. A line break is
+// neither, so no word crosses one, and nor is a mark, which is taken by itself.
+private kind_at(s: string, bs: []const usize, k: usize) -> int =
+    if breaks(s, bs[k]) then 0
+    elif blank(s, bs, k) then 1
+    elif in_word(s, bs, k) then 2
+    else 3
+
+// The word the character at `at` is in, which is what a double-click selects: or the run of spaces, or
+// the one mark. At a line's end it is the last word of the line, and on an empty line nothing.
+private[ui] word_at(s: string, at: usize) -> Selection
+    val bs = boundaries(s)
+    val v = bs.view()
+    val last = v.len - 1
+    var i = slot(v, at)
+
+    if i == last || kind_at(s, v, i) == 0
+        if i == 0 || kind_at(s, v, i - 1) == 0 then return Selection(v[i], v[i])
+
+        i -= 1
+
+    val kind = kind_at(s, v, i)
+    var lo = i
+    var hi = i + 1
+
+    if kind == 3 then return Selection(v[lo], v[hi])
+
+    while lo > 0 && kind_at(s, v, lo - 1) == kind
+        lo -= 1
+
+    while hi < last && kind_at(s, v, hi) == kind
+        hi += 1
+
+    Selection(v[lo], v[hi])
+end word_at
+
+// The line `at` is on with the break that ends it, which is what a triple-click selects.
+private[ui] line_at(s: string, at: usize) -> Selection
+    val stop = line_end(s, at)
+
+    Selection(line_start(s, at), if stop < s.len then stop + 1 else stop)
+end line_at
 
 // ## Lines, which only an area has
 

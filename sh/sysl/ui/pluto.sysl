@@ -104,6 +104,14 @@ struct PlutoCanvas
     // shows. See `Canvas.cursor`.
     shape(*self) -> Cursor = self.shapes.now
 
+    // Draw into `vg` from here on: what a frame loop says when its window has a new size and so a new
+    // surface.
+    //
+    // **Everything else stays**, which is why it is not a new canvas: who has the keyboard, where the
+    // caret is, what each field can undo, a press being held and the animations under way are the
+    // window's, and a window that changed its size is the same window. Said between two frames.
+    draw_on(*self, vg: &plutovg.Canvas) = self.vg = vg
+
     // Where the pointer is, which the frame loop sets once a frame before painting.
     point(*self, x: int, y: int, down: bool)
         self.px = x
@@ -138,9 +146,20 @@ struct PlutoCanvas
     // **The keys are not cleared here**, though it looks like the place: a frame loop polls its
     // events before it ticks its clock, so clearing them here would throw away the keys of the frame
     // about to be painted. `render` does it, at the end, which is the only moment that is certain.
-    tick(*self, dt: real)
+    //
+    // **`rested` is time a frame loop spent asleep before this frame**, over and above `dt`. It passes on
+    // the tooltips' clock, which measures how long the pointer has stood still, and not for the
+    // animations: a loop sleeps only when nothing is moving, so an animation this frame starts would
+    // otherwise be handed the whole sleep and be drawn finished.
+    tick(*self, dt: real, rested: real = 0.0)
         self.anim.tick(dt)
-        self.tips.tick(dt)
+        self.tips.tick(dt + rested)
+
+    // How many seconds after the frame just drawn the picture will change with nothing new having
+    // happened: zero while an animation is on its way, the time left before a tooltip appears, or `None`
+    // for a picture that stands until there is input or a write. **What a frame loop may sleep for.** It
+    // speaks for the toolkit's own clocks, not for a view that reads a clock of its own.
+    due(*self) -> Option[real] = due_of(&self.anim, &self.tips)
 
     // The size and the style in force, with everything a run drawn in them needs.
     private now(*self) -> &Sizing
@@ -430,6 +449,12 @@ impl Canvas for PlutoCanvas
     override killed(*self) -> Killed = self.board.kill
 
     override kill(*self, k: Killed) = self.board.kill = k
+
+    override clipboard(*self) -> string = self.board.clipboard()
+
+    override set_clipboard(*self, s: string) = self.board.set_clipboard(s)
+
+    override writing(*self, id: int) -> Option[&Writing] = self.board.writing(id)
 
     override keys_done(*self)
         self.board.reset()

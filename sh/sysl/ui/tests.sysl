@@ -4342,13 +4342,12 @@ private alt_moves_by_words_as_control_does()
            "alt widens home as control does")
 end alt_moves_by_words_as_control_does
 
-// **Command is not a word motion**: ⌘→ is a shortcut an application may take, so a field moves one
-// character for it, as it did when the driver dropped the key entirely.
+// **Command is not a word motion**: ⌘→ goes to the end of the line.
 @test
 private command_is_not_a_word_motion()
     val s = "one two"
 
-    assert(apply(s, caret(0), press(Key.Right, cmd = true)).sel == caret(1), "one character")
+    assert(apply(s, caret(0), press(Key.Right, cmd = true)).sel == caret(7), "the line's end, not a word's")
     assert(!press(Key.Right, cmd = true).by_word)
     assert(press(Key.Right, ctrl = true).by_word && press(Key.Right, alt = true).by_word)
     assert(!press(Key.Right, shift = true).by_word)
@@ -4429,7 +4428,8 @@ private up_and_down_keep_the_column()
     assert(apply(s, caret(10), press(Key.Up), true).sel == caret(7), "up onto the short one")
     assert(apply(s, caret(2), press(Key.Up), true).sel == caret(0), "above the first line is the start")
     assert(apply(s, caret(12), press(Key.Down), true).sel == caret(14), "below the last is the end")
-    assert(apply(s, caret(2), press(Key.Up)).sel == caret(2), "and neither moves in a field")
+    assert(with_kills(s, caret(2), press(Key.Up), false, Killed(), false).0.sel == caret(2),
+           "and neither moves in a field, but on a Mac")
 end up_and_down_keep_the_column
 
 // **Tab and escape belong to the application**: a field that swallowed them is one nothing could

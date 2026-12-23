@@ -187,6 +187,54 @@ struct Keyboard
     // that a line killed in one field is yanked into another.
     kill: Killed = Killed()
 
+    // Which view had the keyboard when the press this frame follows took it away. **It is the same view
+    // still being typed in when the press was inside it**, so taking it back is not an arrival.
+    left: int = NOBODY
+
+    // What each field remembers, by its id.
+    private written: Buf[&Writing] = buf()
+
+    // The clipboard: the system's, once a frame loop has said how to reach it, and until then one the
+    // window keeps for itself.
+    private clip: string = ""
+    private reads: Option[&Fn() -> string] = None
+    private writes: Option[&Fn(string) -> unit] = None
+
+    // Use the window system's clipboard, through `read` and `write`. A frame loop says it once for each
+    // canvas it makes.
+    share_clipboard(*self, read: &Fn() -> string, write: &Fn(string) -> unit)
+        self.reads = Some(read)
+        self.writes = Some(write)
+
+    // What is on the clipboard, `""` for nothing.
+    clipboard(*self) -> string = self.reads match
+        Some(f) -> f()
+        None -> self.clip
+
+    // Put `s` on it.
+    set_clipboard(*self, s: string)
+        self.writes match
+            Some(f) -> f(s)
+            None -> self.clip = s
+
+    // What the field `id` remembers, or `None` for one that has never had the keyboard. The focused one
+    // always has something.
+    writing(*self, id: int) -> Option[&Writing]
+        for w in self.written.view()
+            if w.id == id then return Some(w)
+
+        if id == NOBODY || id != self.focus then return None
+
+        // **The oldest is forgotten past sixty-four**, so a program that numbers its fields afresh every
+        // time does not grow for ever.
+        if self.written.len() >= 64 then self.written.remove(0)
+
+        val made = nothing_written(id)
+
+        self.written.push(made)
+        Some(made)
+    end writing
+
     // The view `id` wants Alt as Meta while it has the keyboard. Asked by any other, it is not heard.
     want_meta(*self, id: int)
         if id == self.focus then self.asked_meta = id
@@ -215,6 +263,8 @@ struct Keyboard
     // here because a tap does not last long enough to be noticed any other way.
     moved(*self, x: int, y: int, down: bool)
         if down && !self.was_down
+            if !self.fresh then self.left = self.focus
+
             self.focus = NOBODY
             self.tap_x = x
             self.tap_y = y
@@ -237,14 +287,28 @@ struct Keyboard
     taps(*self) -> int = if self.fresh then self.count else 0
 
     // Give the keyboard to `id`, and start it with an empty caret if it did not have it before.
+    //
+    // **A press inside the view that had it is not a change**: the caret is where it was, which is what
+    // a press with Shift held extends from.
     take(*self, id: int)
         if self.focus != id
             self.focus = id
-            self.sel = nothing_selected()
             self.kill = self.kill.ended()
 
-    // Where the focused view's caret is now.
-    edit(*self, sel: Selection) = self.sel = sel
+            if !self.fresh || self.left != id
+                self.sel = nothing_selected()
+                self.writing(id) match
+                    Some(w) -> w.here = false
+                    None -> ()
+    end take
+
+    // Where the focused view's caret is now. **Said by the program before the field has been painted, it
+    // stands**, in place of where a field given the keyboard would put it.
+    edit(*self, sel: Selection)
+        self.sel = sel
+        self.writing(self.focus) match
+            Some(w) -> w.here = true
+            None -> ()
 
     // The focused view `id` asks to be told when it stops being the focused one. Called each frame it
     // paints focused, so the callback is always the latest build's. **A different view that was

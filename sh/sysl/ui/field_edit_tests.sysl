@@ -1,0 +1,794 @@
+module sh.sysl.ui
+@tests
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.plutovg
+
+// Ordinary editing in a field and an area: what focus does to the caret, selecting with the pointer and
+// the keys, the clipboard and undo. The rules that depend on the platform take it as an argument; what is
+// painted is pressed with whichever shortcut key this one has.
+//
+// A character is eight points wide and a line sixteen tall, and the text starts six in from the corner.
+
+private val LINE: Rect = Rect(0, 0, 200, 28)
+private val LINES: Rect = Rect(0, 0, 200, 60)
+
+private at(i: usize) -> Selection = Selection(i, i)
+
+private chord(t: string, shift: bool = false) -> Press =
+    press(Key.Typed(t), shift = shift, ctrl = !COMMAND_IS_CMD, cmd = COMMAND_IS_CMD)
+
+// The keys sent in one frame of `v`.
+private send(c: *Recorder, v: &View, r: Rect, ps: []const Press)
+    for p in ps
+        c.key(p)
+
+    v.paint(c, r)
+    c.keys_done()
+end send
+
+private key(c: *Recorder, v: &View, r: Rect, p: Press) = send(c, v, r, [p])
+
+// The pointer down at a point for the `n`th time, painted and still held.
+private down(c: *Recorder, v: &View, r: Rect, x: int, y: int, n: int = 1)
+    c.point(x, y, true)
+    c.counted(n)
+    v.paint(c, r)
+    c.keys_done()
+end down
+
+private drag(c: *Recorder, v: &View, r: Rect, x: int, y: int)
+    c.point(x, y, true)
+    v.paint(c, r)
+    c.keys_done()
+end drag
+
+private click(c: *Recorder, v: &View, r: Rect, x: int, y: int, n: int = 1)
+    down(c, v, r, x, y, n)
+    c.point(x, y, false)
+
+// The x of the boundary before character `i`.
+private x_at(i: int) -> int = 6 + 8 * i
+
+private painted(c: *Recorder, v: &View, r: Rect) -> string
+    c.ops = buf()
+    v.paint(c, r)
+    c.dump()
+end painted
+
+// ## The keyboard given
+
+@test
+private a_field_given_the_keyboard_has_its_text_selected()
+    val t = signal("needle")
+    val v = text_field(t, 1)
+    var c = recorder()
+
+    c.take_focus(1)
+
+    val shown = painted(&c, v, LINE)
+
+    assert(c.editing() == Selection(0, 6), "all of it, the caret at the end")
+    assert(shown.contains(s"fill 6,6 48x16 #${dark().selection}\n"), shown)
+    assert(shown.contains(s"fill 54,6 2x16 #${dark().ink}\n"), shown)
+
+    key(&c, v, LINE, typed("zzz"))
+    assert_eq(t.read(), "zzz", "typing replaces it")
+end a_field_given_the_keyboard_has_its_text_selected
+
+@test
+private a_key_in_the_frame_of_the_focus_replaces_the_text_too()
+    val t = signal("needle")
+    val v = text_field(t, 1)
+    var c = recorder()
+
+    c.take_focus(1)
+    key(&c, v, LINE, typed("z"))
+    assert_eq(t.read(), "z")
+end a_key_in_the_frame_of_the_focus_replaces_the_text_too
+
+@test
+private a_program_that_says_where_the_caret_goes_is_heard()
+    val t = signal("needle")
+    val v = text_field(t, 1)
+    var c = recorder()
+
+    c.take_focus(1)
+    c.edit(at(2))
+    v.paint(&c, LINE)
+    assert(c.editing() == at(2))
+end a_program_that_says_where_the_caret_goes_is_heard
+
+@test
+private a_press_places_the_caret_and_selects_nothing()
+    val t = signal("needle")
+    val v = text_field(t, 1)
+    var c = recorder()
+
+    click(&c, v, LINE, x_at(3), 14)
+    assert(c.editing() == at(3))
+
+    v.paint(&c, LINE)
+    assert(c.editing() == at(3), "nor in the frame after")
+
+    // The border is the field's too, and its nearest place is the start or the end.
+    click(&c, v, LINE, 199, 2)
+    assert(c.editing() == at(6))
+    click(&c, v, LINE, 1, 27)
+    assert(c.editing() == at(0))
+end a_press_places_the_caret_and_selects_nothing
+
+@test
+private clicking_away_and_coming_back()
+    val a = signal("one two")
+    val b = signal("one\ntwo\nsix")
+    val f = text_field(a, 1)
+    val g = text_area(b, 2)
+    var c = recorder()
+
+    c.take_focus(1)
+    f.paint(&c, LINE)
+    c.keys_done()
+
+    val rested = painted(&recorder(), f, LINE)
+
+    c.point(500, 500, true)
+    assert_eq(painted(&c, f, LINE), rested, "a field clicked away from shows no selection")
+    c.keys_done()
+    c.point(500, 500, false)
+
+    c.take_focus(1)
+    f.paint(&c, LINE)
+    assert(c.editing() == Selection(0, 7), "and is selected again when it is given the keyboard again")
+
+    // An area has the caret it was left with.
+    click(&c, g, LINES, x_at(1), 6 + 16 + 4)
+    assert(c.editing() == at(5))
+    c.take_focus(1)
+    f.paint(&c, LINE)
+    g.paint(&c, LINES)
+    c.take_focus(2)
+    g.paint(&c, LINES)
+    assert(c.editing() == at(5), "the area's caret")
+
+    // Text that has got shorter meanwhile does not leave it outside, nor inside a character.
+    c.take_focus(1)
+    b.set("né")
+    c.take_focus(2)
+    g.paint(&c, LINES)
+    assert(c.editing() == at(3))
+    c.take_focus(1)
+    b.set("éééé")
+    c.take_focus(2)
+    g.paint(&c, LINES)
+    assert(c.editing() == at(2), "é is two bytes")
+end clicking_away_and_coming_back
+
+@test
+private another_fields_caret_does_not_scroll_this_one()
+    val a = signal("abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz")
+    val f = text_field(a, 1)
+    val g = text_field(a, 2)
+    var c = recorder()
+
+    c.take_focus(1)
+    f.paint(&c, LINE)
+    assert_eq(painted(&c, g, LINE), painted(&recorder(), g, LINE))
+end another_fields_caret_does_not_scroll_this_one
+
+// ## Selecting with the pointer
+
+@test
+private a_double_click_takes_a_word_and_a_drag_from_it_takes_more()
+    val t = signal("one two:three  four")
+    val v = text_field(t, 1)
+    var c = recorder()
+
+    click(&c, v, LINE, x_at(5), 14)
+    down(&c, v, LINE, x_at(5), 14, 2)
+    assert(c.editing() == Selection(4, 7), "two")
+
+    drag(&c, v, LINE, x_at(9) + 3, 14)
+    assert(c.editing() == Selection(4, 13), "by words, to the end of the one under the pointer")
+    drag(&c, v, LINE, x_at(1), 14)
+    assert(c.editing() == Selection(7, 0), "and backwards, keeping the word it began in")
+    c.point(x_at(1), 14, false)
+
+    // The far half of a word's last letter is that word, not the space after it.
+    click(&c, v, LINE, x_at(2) + 6, 14, 2)
+    assert(c.editing() == Selection(0, 3))
+    click(&c, v, LINE, x_at(7) + 1, 14, 2)
+    assert(c.editing() == Selection(7, 8), "a mark is not the letters beside it")
+    click(&c, v, LINE, x_at(13) + 9, 14, 2)
+    assert(c.editing() == Selection(13, 15), "nor are spaces")
+    click(&c, v, LINE, 190, 14, 2)
+    assert(c.editing() == Selection(15, 19), "past the end is the last word")
+end a_double_click_takes_a_word_and_a_drag_from_it_takes_more
+
+@test
+private a_triple_click_takes_a_field_whole_and_an_areas_line()
+    val s = "one two\nthree\nsix"
+    val a = text_area(signal(s), 1)
+    val f = text_field(signal("one two"), 2)
+    var c = recorder()
+
+    click(&c, f, LINE, x_at(2), 14, 3)
+    assert(c.editing() == Selection(0, 7))
+
+    down(&c, a, LINES, x_at(2), 10, 3)
+    assert(c.editing() == Selection(0, 8), "with its line break")
+    drag(&c, a, LINES, x_at(1), 6 + 16 + 4)
+    assert(c.editing() == Selection(0, 14), "a drag takes whole lines")
+    c.point(0, 0, false)
+
+    click(&c, a, LINES, x_at(1), 6 + 32 + 4, 3)
+    assert(c.editing() == Selection(14, 17), "the last line has no break")
+end a_triple_click_takes_a_field_whole_and_an_areas_line
+
+@test
+private the_word_at_a_place()
+    assert(word_at("héllo wörld", 3) == Selection(0, 6), "an accent is a letter")
+    assert(word_at("a_1 b", 0) == Selection(0, 3))
+    assert(word_at("ab\ncd", 2) == Selection(0, 2), "a line's end is its last word")
+    assert(word_at("a\n\nb", 2) == at(2), "an empty line has none")
+    assert(word_at("", 0) == at(0))
+    assert(word_at("a\n", 2) == at(2))
+    assert(word_at("a((b", 1) == Selection(1, 2), "one mark, not the run of them")
+    assert(word_at("a  b", 2) == Selection(1, 3), "but spaces together")
+end the_word_at_a_place
+
+// Every boundary a move by words stops at from the start of `s`, and then from its end.
+private stops(s: string) -> string
+    val bs = boundaries(s)
+    val v = bs.view()
+    var out = ""
+    var i = 0usize
+
+    while i < s.len
+        i = word_right(s, v, i)
+        out += s"$i "
+
+    out += "|"
+
+    while i > 0
+        i = word_left(s, v, i)
+        out += s" $i"
+
+    out
+end stops
+
+// What a double-click takes at each place in `s`, end to end.
+private words_in(s: string) -> string
+    var out = ""
+    var i = 0usize
+
+    while i < s.len
+        val w = word_at(s, i)
+
+        out += s"[${selected_text(s, w)}]"
+
+        // At a line's break it is the word before that is taken.
+        i = if w.hi() > i then w.hi() else i + 1
+
+    out
+end words_in
+
+// **The answers are a Mac's own**, read off an `NSTextView`: `moveWordRight`, `moveWordLeft` and a
+// selection by word.
+@test
+private a_word_is_what_a_mac_says_it_is()
+    assert_eq(stops("foo.bar baz"), "7 11 | 8 0")
+    assert_eq(words_in("foo.bar baz"), "[foo.bar][ ][baz]")
+    assert_eq(stops("foo_bar-baz qux"), "7 11 15 | 12 8 0")
+    assert_eq(stops("don't stop"), "5 10 | 6 0")
+    assert_eq(stops("a.b(c, d) = 3.14;"), "3 5 8 16 17 | 12 7 4 0")
+    assert_eq(words_in("a.b(c, d) = 3.14;"), "[a.b][(][c][,][ ][d][)][ ][=][ ][3.14][;]")
+    assert_eq(stops("http://x.org/a_b?c=1"), "4 12 16 18 20 | 19 17 13 7 0")
+    assert_eq(stops("  two  gaps  "), "5 11 13 | 7 2 0")
+    assert_eq(words_in("  two  gaps  "), "[  ][two][  ][gaps][  ]")
+    assert_eq(stops("x += y_1;"), "1 8 9 | 5 0")
+    assert_eq(stops("one\ntwo three"), "3 7 13 | 8 4 0")
+    assert_eq(words_in("one\ntwo"), "[one][one][two]", "a break is no word, and its line's last is")
+    assert_eq(stops("foo:bar 1,000 a:b"), "3 7 13 15 17 | 16 14 8 4 0")
+    assert_eq(words_in("--flag=val ...  end"), "[-][-][flag][=][val][ ][.][.][.][  ][end]")
+    assert_eq(stops("--flag=val ...  end"), "6 10 19 | 16 7 2 0")
+    assert_eq(words_in("foo. bar"), "[foo][.][ ][bar]")
+    assert_eq(stops("f(x)"), "1 3 4 | 2 0")
+end a_word_is_what_a_mac_says_it_is
+
+@test
+private what_joins_two_letters_joins_nothing_else()
+    assert_eq(words_in("a,b"), "[a][,][b]", "a comma is a number's")
+    assert_eq(words_in("a.1"), "[a][.][1]")
+    assert_eq(words_in(".a"), "[.][a]")
+    assert_eq(words_in("a..b"), "[a][.][.][b]")
+    assert_eq(words_in("_._"), "[_][.][_]")
+    assert_eq(words_in("don\u{2019}t"), "[don\u{2019}t]", "a curly apostrophe too")
+    assert_eq(words_in("\u{201c}hé\u{201d}"), "[\u{201c}][hé][\u{201d}]", "but not the quotes")
+    assert_eq(words_in("a\u{2014}b"), "[a][\u{2014}][b]")
+end what_joins_two_letters_joins_nothing_else
+
+// A letter and its accent written as two characters, and a family of three joined into one emoji.
+private val ACCENTED: string = "ae\u{301}b"
+private val FAMILY: string = "a\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}b"
+
+@test
+private what_a_reader_counts_as_one_character_is_one()
+    for (s, stop) in [(ACCENTED, 4usize), (FAMILY, 19usize)]
+        for multiline in [false, true]
+            assert(apply(s, at(1), press(Key.Right), multiline).sel == at(stop), "over all of it")
+            assert(apply(s, at(stop), press(Key.Left), multiline).sel == at(1), "and back")
+            assert(apply(s, at(1), press(Key.Right, shift = true), multiline).sel == Selection(1, stop))
+            assert(apply(s, at(stop), press(Key.Backspace), multiline) == Edited("ab", at(1)), "whole")
+            assert(apply(s, at(1), press(Key.Delete), multiline) == Edited("ab", at(1)))
+
+        // An offset the program left inside one goes to its ends.
+        assert(apply(s, at(2), press(Key.Left)).sel == at(1))
+        assert(apply(s, at(2), press(Key.Right)).sel == at(stop))
+
+        val d = document(s)
+
+        d.go(0, 1)
+        d.horizontal(1)
+        assert_eq(d.caret().col, int(stop))
+        d.horizontal(-1)
+        assert_eq(d.caret().col, 1)
+        d.go(0, 2)
+        assert_eq(d.caret().col, 1, "and no caret is put inside one")
+        d.go(0, int(stop))
+        d.erase(-1)
+        assert_eq(d.text(), "ab")
+        d.undo()
+        assert_eq(d.text(), s)
+        d.go(0, 1)
+        d.erase(1)
+        assert_eq(d.text(), "ab")
+end what_a_reader_counts_as_one_character_is_one
+
+@test
+private an_accent_is_part_of_its_word()
+    assert(word_at("xe\u{301}y z", 1) == Selection(0, 5))
+    assert_eq(stops("e\u{301}t e\u{301}"), "4 8 | 5 0")
+    assert(pair_at(ACCENTED, 4) == Some((1usize, 4usize, 5usize)), "and changes places with its letter")
+
+@test
+private a_crlf_is_one_break()
+    val s = "one\r\ntwo"
+
+    assert(apply(s, at(3), press(Key.Right), true).sel == at(5))
+    assert(apply(s, at(5), press(Key.Backspace), true) == Edited("onetwo", at(3)))
+    assert(word_at(s, 3) == Selection(0, 3))
+    assert(pair_at(s, 3) == Some((1usize, 2usize, 3usize)), "nothing is swapped over it")
+end a_crlf_is_one_break
+
+@test
+private a_press_held_still_selects_no_further()
+    val a = text_area(signal("one\ntwo\nthree\nfour\nfive\nsix"), 1)
+    var c = recorder()
+
+    // The third row of three, whose line break takes the caret to the fourth.
+    down(&c, a, LINES, x_at(1), 6 + 32 + 4, 3)
+    assert(c.editing() == Selection(8, 14))
+
+    for _ in 0..<4
+        drag(&c, a, LINES, x_at(1), 6 + 32 + 4)
+
+    assert(c.editing() == Selection(8, 14), "the text moved under the pointer, which did not")
+    drag(&c, a, LINES, x_at(1), 90)
+    drag(&c, a, LINES, x_at(1), 90)
+    assert(c.editing().hi() > 19, "below the box it goes on")
+end a_press_held_still_selects_no_further
+
+@test
+private a_press_the_field_never_saw_takes_a_place()
+    val v = text_field(signal("one two three"), 1)
+    var c = recorder()
+
+    click(&c, v, LINE, x_at(1), 14, 2)
+    assert(c.editing() == Selection(0, 3))
+
+    // The button goes down with nothing painted there, and the field is under it a frame later.
+    c.point(x_at(5), 14, true)
+    c.keys_done()
+    c.point(x_at(5), 14, true)
+    c.take_focus(1)
+    v.paint(&c, LINE)
+    c.keys_done()
+    drag(&c, v, LINE, x_at(8), 14)
+    assert(c.editing() == Selection(5, 8), s"${c.editing().anchor} ${c.editing().head}")
+end a_press_the_field_never_saw_takes_a_place
+
+// On a canvas that keeps nothing every frame would otherwise be the first.
+@test
+private a_canvas_that_keeps_nothing_leaves_the_caret_alone()
+    assert(nothing_written(1, true).here && !nothing_written(1).here)
+
+// **A window that changes its size draws into another surface and is the same window**: the caret, the
+// edits to undo and a press being held are all where they were.
+@test
+private a_canvas_given_another_surface_keeps_what_the_window_had()
+    val face = plutovg.font("/System/Library/Fonts/Supplemental/Arial.ttf") match
+        Some(f) -> f
+        None -> plutovg.font("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf").unwrap()
+    val small = plutovg.surface(200, 40).unwrap()
+    val large = plutovg.surface(400, 40).unwrap()
+    val t = signal("one")
+    val v = text_field(t, 1)
+    var c = pluto_canvas(plutovg.canvas(small).unwrap(), face, 13.0)
+
+    c.take_focus(1)
+    render(v, &c, LINE)
+    c.key(press(Key.End))
+    c.key(typed("!"))
+    render(v, &c, LINE)
+    assert_eq(t.read(), "one!")
+
+    large.clear(0.0, 0.0, 0.0)
+    c.draw_on(plutovg.canvas(large).unwrap())
+    render(v, &c, Rect(200, 0, 200, 28))
+    assert(c.focus() == 1 && c.editing() == at(4), "the keyboard and the caret")
+    assert(large.data()[usize(14 * large.stride() + 300 * 4)] != 0, "and it is drawn on the new one")
+
+    c.key(chord("z"))
+    render(v, &c, Rect(200, 0, 200, 28))
+    assert_eq(t.read(), "one", "with its edits")
+end a_canvas_given_another_surface_keeps_what_the_window_had
+
+@test
+private shift_and_a_press_extends()
+    val v = text_field(signal("one two three"), 1)
+    var c = recorder()
+
+    c.chord.keys = Modifiers(true, false, false, false)
+    click(&c, v, LINE, x_at(5), 14)
+    assert(c.editing() == at(5), "nothing to extend in a field that had no caret")
+
+    click(&c, v, LINE, x_at(8), 14)
+    assert(c.editing() == Selection(5, 8))
+    down(&c, v, LINE, x_at(2), 14)
+    assert(c.editing() == Selection(5, 2), "from the same place, the other way")
+    drag(&c, v, LINE, x_at(11), 14)
+    assert(c.editing() == Selection(5, 11), "and a drag goes on from it")
+end shift_and_a_press_extends
+
+@test
+private a_press_in_a_scrolled_field_leaves_the_text_where_it_is()
+    val s = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"
+    val v = text_field(signal(s), 1, 100)
+    val box = Rect(0, 0, 100, 28)
+    var c = recorder()
+
+    // Eighty-eight points of room and two for the caret: the text's end is 416 along, so it is 330 left.
+    c.take_focus(1)
+    v.paint(&c, box)
+    c.keys_done()
+
+    down(&c, v, box, 6 + 38, 14)
+    assert(c.editing() == at(46), "368 along")
+    assert(painted(&c, v, box).contains("text -324,6"), c.dump())
+
+    drag(&c, v, box, 6 + 54, 14)
+    drag(&c, v, box, 6 + 54, 14)
+    assert(c.editing() == Selection(46, 48), "and the end the press began at stays put")
+
+    // Out of the side, it scrolls while the pointer is held there.
+    drag(&c, v, box, -40, 14)
+
+    val first = c.editing().head
+
+    drag(&c, v, box, -40, 14)
+    assert(c.editing().anchor == 46 && c.editing().head < first, "further each frame")
+end a_press_in_a_scrolled_field_leaves_the_text_where_it_is
+
+@test
+private a_field_scrolls_no_more_than_it_must()
+    val t = signal("abcdefghijklmnopqrst")
+    val v = text_field(t, 1, 100)
+    val box = Rect(0, 0, 100, 28)
+    var c = recorder()
+
+    c.take_focus(1)
+    v.paint(&c, box)
+    c.keys_done()
+    key(&c, v, box, press(Key.Right))
+    assert(painted(&c, v, box).contains("text -68,6"), c.dump())
+
+    send(&c, v, box, [press(Key.Left), press(Key.Left)])
+    assert(painted(&c, v, box).contains("text -68,6"), "two back, and it is still in view")
+
+    // Shorter text leaves no gap after it.
+    t.set("abcdefghijklm")
+    assert(painted(&c, v, box).contains("text -12,6"), c.dump())
+    t.set("ab")
+    assert(painted(&c, v, box).contains("text 6,6"), c.dump())
+end a_field_scrolls_no_more_than_it_must
+
+// ## The keys
+
+private mac(s: string, sel: Selection, p: Press, area: bool = false) -> Edited =
+    with_kills(s, sel, p, area, Killed(), true).0
+
+private other(s: string, sel: Selection, p: Press, area: bool = false) -> Edited =
+    with_kills(s, sel, p, area, Killed(), false).0
+
+@test
+private select_all_is_the_platforms_key()
+    val cmd_a = press(Key.Typed("a"), cmd = true)
+    val ctrl_a = press(Key.Typed("a"), ctrl = true)
+
+    assert(mac("hello", at(2), cmd_a) == Edited("hello", Selection(0, 5)))
+    assert(mac("hello", at(2), ctrl_a) == Edited("hello", at(0)), "the start of the line on a Mac")
+    assert(other("hello", at(2), ctrl_a) == Edited("hello", Selection(0, 5)))
+    assert(other("hello", at(2), cmd_a) == Edited("hello", at(2)))
+    assert(other("a\nb", at(2), press(Key.Typed("A"), ctrl = true), true) == Edited("a\nb", Selection(0, 3)),
+           "with the caps lock on")
+    assert(other("hello", at(2), press(Key.Typed("a"), ctrl = true, alt = true)) == Edited("hello", at(2)),
+           "AltGr is Ctrl and Alt")
+end select_all_is_the_platforms_key
+
+@test
+private the_chords_each_platform_has()
+    val z = press(Key.Typed("z"), cmd = true)
+
+    assert(chord_of(z, true) == Some(TextCommand.Undo))
+    assert(chord_of(press(Key.Typed("z"), cmd = true, shift = true), true) == Some(TextCommand.Redo))
+    assert(chord_of(z, false) == None)
+    assert(chord_of(press(Key.Typed("y"), ctrl = true), false) == Some(TextCommand.Redo))
+    assert(chord_of(press(Key.Typed("y"), ctrl = true), true) == None, "which is yank there")
+    assert(chord_of(press(Key.Insert, shift = true), false) == Some(TextCommand.Paste))
+    assert(chord_of(press(Key.Insert, ctrl = true), false) == Some(TextCommand.Copy))
+    assert(chord_of(press(Key.Delete, shift = true), false) == Some(TextCommand.Cut))
+    assert(chord_of(press(Key.Delete, shift = true), true) == None)
+    assert(chord_of(typed("c"), false) == None)
+end the_chords_each_platform_has
+
+@test
+private command_and_an_arrow_go_to_the_ends()
+    val s = "one\ntwo\nsix"
+
+    assert(mac(s, at(5), press(Key.Left, cmd = true), true) == Edited(s, at(4)))
+    assert(mac(s, at(5), press(Key.Right, cmd = true), true) == Edited(s, at(7)))
+    assert(mac(s, at(5), press(Key.Up, cmd = true), true) == Edited(s, at(0)))
+    assert(mac(s, at(5), press(Key.Down, cmd = true), true) == Edited(s, at(11)))
+    assert(mac(s, at(5), press(Key.Down, cmd = true, shift = true), true) == Edited(s, Selection(5, 11)))
+    assert(mac("one", at(1), press(Key.Up)) == Edited("one", at(0)), "a Mac's field has its ends up and down")
+    assert(mac("one", at(1), press(Key.Down, shift = true)) == Edited("one", Selection(1, 3)))
+    assert(other("one", at(1), press(Key.Down)) == Edited("one", at(1)))
+end command_and_an_arrow_go_to_the_ends
+
+@test
+private deleting_by_the_word_and_the_line()
+    assert(mac("one two", at(7), press(Key.Backspace, alt = true)) == Edited("one ", at(4)))
+    assert(other("one two", at(7), press(Key.Backspace, ctrl = true)) == Edited("one ", at(4)))
+    assert(mac("one two", at(0), press(Key.Delete, alt = true)) == Edited(" two", at(0)))
+    assert(mac("one two", Selection(1, 2), press(Key.Backspace, alt = true)) == Edited("oe two", at(1)),
+           "a selection goes instead")
+    assert(mac("one\ntwo", at(6), press(Key.Backspace, cmd = true), true) == Edited("one\no", at(4)))
+    assert(mac("one\ntwo", at(4), press(Key.Backspace, cmd = true), true) == Edited("onetwo", at(3)),
+           "at the line's start, the break")
+    assert(mac("one two", at(5), press(Key.Backspace, cmd = true)) == Edited("wo", at(0)))
+    assert(mac("one", at(0), press(Key.Backspace, alt = true)) == Edited("one", at(0)))
+end deleting_by_the_word_and_the_line
+
+@test
+private an_area_moves_up_and_down_by_where_its_letters_are()
+    val s = "abcdefgh\nab\nabcdefgh"
+    val v = text_area(signal(s), 1)
+    var c = recorder()
+
+    click(&c, v, LINES, x_at(6), 10)
+    key(&c, v, LINES, press(Key.Down))
+    assert(c.editing() == at(11), "the end of a short line")
+    key(&c, v, LINES, press(Key.Down))
+    assert(c.editing() == at(18), "and back to where it set out from")
+    key(&c, v, LINES, press(Key.PageUp, shift = true))
+    assert(c.editing() == Selection(18, 6), "a page is what is shown")
+    key(&c, v, LINES, press(Key.Up))
+    assert(c.editing() == at(0), "above the first line is the start")
+    send(&c, v, LINES, [press(Key.PageDown), press(Key.Down)])
+    assert(c.editing() == at(s.len), "and below the last the end")
+end an_area_moves_up_and_down_by_where_its_letters_are
+
+// ## The clipboard
+
+@test
+private cut_copy_and_paste()
+    val t = signal("one two")
+    val v = text_field(t, 1)
+    var c = recorder()
+
+    c.set_clipboard("kept")
+    click(&c, v, LINE, x_at(3), 14)
+    key(&c, v, LINE, chord("c"))
+    key(&c, v, LINE, chord("x"))
+    assert_eq(c.clipboard(), "kept", "nothing selected is nothing copied")
+    assert_eq(t.read(), "one two")
+
+    c.edit(Selection(3, 0))
+    key(&c, v, LINE, chord("c"))
+    assert_eq(c.clipboard(), "one")
+    assert(c.editing() == Selection(3, 0), "a copy leaves the selection")
+
+    key(&c, v, LINE, chord("x"))
+    assert_eq(t.read(), " two")
+    send(&c, v, LINE, [press(Key.End), chord("v"), chord("v")])
+    assert_eq(t.read(), " twooneone")
+
+    c.set_clipboard("")
+    send(&c, v, LINE, [chord("a"), chord("v")])
+    assert_eq(t.read(), " twooneone", "an empty clipboard takes nothing out")
+end cut_copy_and_paste
+
+@test
+private a_field_takes_one_line_from_the_clipboard()
+    assert_eq(pasted("a\r\nb\rc\n", false), "a b c")
+    assert_eq(pasted("a\r\nb\rc\n", true), "a\nb\nc\n")
+    assert_eq(pasted("\n", false), "")
+    assert_eq(pasted("", false), "")
+end a_field_takes_one_line_from_the_clipboard
+
+@test
+private the_windows_clipboard_is_used_once_it_is_known()
+    val system = signal("theirs")
+    val t = signal("ours")
+    val v = text_field(t, 1)
+    var c = recorder()
+
+    c.board.share_clipboard(() -> system.read(), s -> system.set(s))
+    c.take_focus(1)
+    key(&c, v, LINE, chord("c"))
+    assert_eq(system.read(), "ours")
+    system.set("new")
+    key(&c, v, LINE, chord("v"))
+    assert_eq(t.read(), "new")
+end the_windows_clipboard_is_used_once_it_is_known
+
+// ## Undo
+
+@test
+private typing_is_undone_by_the_word_and_redone()
+    val t = signal("")
+    val v = text_field(t, 1)
+    var c = recorder()
+
+    c.take_focus(1)
+    for p in ["o", "n", "e", " ", "t", "w", "o"]
+        key(&c, v, LINE, typed(p))
+
+    key(&c, v, LINE, chord("z"))
+    assert_eq(t.read(), "one ")
+    key(&c, v, LINE, chord("z"))
+    assert_eq(t.read(), "")
+    key(&c, v, LINE, chord("z"))
+    assert_eq(t.read(), "", "nothing left")
+    send(&c, v, LINE, [chord("z", shift = true), chord("z", shift = true), chord("z", shift = true)])
+    assert_eq(t.read(), "one two")
+    assert(c.editing() == at(7))
+
+    key(&c, v, LINE, chord("z"))
+    key(&c, v, LINE, typed("x"))
+    key(&c, v, LINE, chord("z", shift = true))
+    assert_eq(t.read(), "one x", "an edit is the end of what could be redone")
+end typing_is_undone_by_the_word_and_redone
+
+@test
+private undo_puts_back_what_was_selected()
+    val t = signal("aaaa")
+    val v = text_field(t, 1)
+    var c = recorder()
+
+    c.take_focus(1)
+    key(&c, v, LINE, typed("b"))
+    key(&c, v, LINE, typed("c"))
+    key(&c, v, LINE, chord("z"))
+    assert_eq(t.read(), "aaaa")
+    assert(c.editing() == Selection(0, 4))
+
+    // In the middle of a run of one letter, where it went is only known from the caret.
+    c.edit(at(1))
+    key(&c, v, LINE, typed("a"))
+    key(&c, v, LINE, chord("z"))
+    assert(t.read() == "aaaa" && c.editing() == at(1), s"${t.read()} ${c.editing().head}")
+end undo_puts_back_what_was_selected
+
+@test
+private erasing_runs_together_and_a_moved_caret_ends_a_run()
+    val t = signal("abcdef")
+    val v = text_field(t, 1)
+    var c = recorder()
+
+    c.take_focus(1)
+    c.edit(at(4))
+    send(&c, v, LINE, [press(Key.Backspace), press(Key.Backspace), press(Key.Delete)])
+    assert_eq(t.read(), "abf")
+    key(&c, v, LINE, chord("z"))
+    assert(t.read() == "abcdef" && c.editing() == at(4), t.read())
+
+    send(&c, v, LINE, [press(Key.Backspace), press(Key.Left), press(Key.Right), press(Key.Backspace)])
+    key(&c, v, LINE, chord("z"))
+    assert_eq(t.read(), "abcef", "the first is a step of its own")
+
+    // A click ends one too.
+    key(&c, v, LINE, typed("x"))
+    click(&c, v, LINE, x_at(4), 14)
+    key(&c, v, LINE, typed("y"))
+    key(&c, v, LINE, chord("z"))
+    assert_eq(t.read(), "abcxef")
+end erasing_runs_together_and_a_moved_caret_ends_a_run
+
+@test
+private accented_letters_are_undone_whole()
+    val t = signal("é")
+    val v = text_field(t, 1)
+    var c = recorder()
+
+    // è and é share their first byte.
+    c.take_focus(1)
+    key(&c, v, LINE, typed("è"))
+    key(&c, v, LINE, chord("z"))
+    assert_eq(t.read(), "é")
+    key(&c, v, LINE, chord("z", shift = true))
+    assert_eq(t.read(), "è")
+end accented_letters_are_undone_whole
+
+@test
+private text_the_program_changed_has_nothing_to_undo()
+    val t = signal("")
+    val v = text_field(t, 1)
+    var c = recorder()
+
+    c.take_focus(1)
+    key(&c, v, LINE, typed("long enough"))
+    t.set("ab")
+    key(&c, v, LINE, chord("z"))
+    assert_eq(t.read(), "ab")
+    key(&c, v, LINE, typed("c"))
+    send(&c, v, LINE, [chord("z"), chord("z")])
+    assert_eq(t.read(), "ab", "only what was typed since")
+end text_the_program_changed_has_nothing_to_undo
+
+@test
+private each_field_keeps_its_own_edits()
+    val a = signal("")
+    val b = signal("")
+    val f = text_field(a, 1)
+    val g = text_field(b, 2)
+    var c = recorder()
+
+    c.take_focus(1)
+    key(&c, f, LINE, typed("a"))
+    c.take_focus(2)
+    key(&c, g, LINE, typed("b"))
+    c.take_focus(1)
+    key(&c, f, LINE, chord("z"))
+    assert(a.read() == "" && b.read() == "b", s"'${a.read()}' '${b.read()}'")
+
+    for id in 3..200
+        c.take_focus(id)
+        c.edit(at(0))
+
+    assert(c.writing(2).is_none(), "the oldest is forgotten in the end")
+end each_field_keeps_its_own_edits
+
+// ## A face whose letters are not a whole number of points wide
+
+@test
+private a_long_line_in_a_fractional_face()
+    val s = "0123456789".repeat(8)
+    val v = text_field(signal(s), 1, 700)
+    val box = Rect(0, 0, 700, 28)
+    var c = recorder(char_w = 7)
+
+    c.part_w = 0.827
+
+    // Eighty letters at 7.827 are 626.16 along, and eighty sevens are 560.
+    click(&c, v, box, 6 + 626, 14)
+    assert(c.editing() == at(80))
+    assert(painted(&c, v, box).contains(s"fill 632,6 2x16 #${dark().ink}\n"), c.dump())
+
+    click(&c, v, box, 6 + 470, 14)
+    assert(c.editing() == at(60), "469.62 along")
+
+    c.edit(Selection(40, 60))
+    assert(painted(&c, v, box).contains(s"fill 319,6 157x16 #${dark().selection}\n"), c.dump())
+end a_long_line_in_a_fractional_face
