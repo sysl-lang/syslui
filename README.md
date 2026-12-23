@@ -295,8 +295,36 @@ bold_italic = …)`, each an optional PlutoVG font. `syslui-sdl` finds them besi
   wider in most proportional ones. A caller that needs a grid of an arbitrary pair of files measures
   both.
 - **A character the bold face lacks is taken from the regular one and thickened to match**, by itself;
-  the rest of the run keeps the bold face. One that the regular face lacks too is its
-  missing-character box.
+  the rest of the run keeps the bold face. One that the regular face lacks too comes from a fallback.
+
+### Characters the font lacks: CJK, symbols, emoji
+
+`pluto_canvas(…, fallbacks = faces)` takes an ordered list of faces to look in for what the text's own
+face lacks. `syslui-sdl` passes the machine's; a program with its own canvas makes them from bytes:
+
+```
+fallback_font(() -> Some(bytes))        // face 0; a second argument picks one from a collection
+```
+
+- **A fallback is read at the first character that is missing**, and once. A program that never shows
+  one pays nothing for the list.
+- **A word comes from one face where any one has all of it**, and only otherwise from the first few.
+- **The line keeps the main face's height and baseline**, and bold and italic are made for a fallback as
+  they are for the main face.
+- **An accent, a joiner or a variation selector stays with its letter**, which is drawn whole by one face.
+- **Emoji are pictures, in colour**, from a face that keeps PNGs: `sbix` (Apple) or `CBDT` (Noto). Flags,
+  skin tones, keycaps and joined people are one picture where the face has one. A face with only `COLR`
+  layers is passed over.
+- **A character no face has is the main face's missing-character box**, as is everything it lacks on a
+  canvas given no fallbacks. Text the main face has is drawn exactly as without them.
+
+`c.text_in(r, t)` draws as `text` does, but keeps a run from a fallback to the width of `r`: centred, and
+smaller where it is too wide. That is how a grid of cells places a wide character in its two.
+
+The four Powerline separators, U+E0B0 to U+E0B3, are drawn as shapes on a canvas with fallbacks whose face
+lacks them, and `text_in` fills `r` with one. Other private-use characters mean what each font decided, so
+they are looked for in a face the program chose and not in one made with `private_use = false`, which is how
+`syslui-sdl` makes those it finds.
 
 ## Positioning: the grid
 

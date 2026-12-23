@@ -1,0 +1,117 @@
+module sh.sysl.ui
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.text.char_columns
+import sh.sysl.plutovg
+
+// A face to look in for a character the text's own face lacks.
+//
+// **Nothing is read until a character is missing.** A face with every Han character in it is tens of
+// megabytes, and a program that only ever shows English must not pay for one; `read` is called at the
+// first missing character and never again, whatever it answered.
+//
+// **What `read` captures lives as long as the face**, and the face reads its bytes in place. So a file
+// is best mapped rather than read, with the mapping kept by the closure: then a glyph costs the pages it
+// is on. `syslui-sdl` does that for the fonts it finds.
+struct FallbackFont
+    private read: &Fn() -> Option[[]const u8]
+    private index: int
+    private private_use: bool
+    private asked: bool
+    private tables: Option[&Tables]
+    private outlines: Buf[&Cut]
+    private color: Option[&ColorFont]
+
+    // Read the face if it has not been, and answer whether there is one.
+    private ready(&self) -> bool
+        if self.asked then return self.tables.is_some()
+
+        self.asked = true
+
+        val b = self.read() match
+            Some(b) -> b
+            None -> return false
+        val t = tables(b, self.index) match
+            Some(t) -> t
+            None -> return false
+
+        color_font(t) match
+            Some(c) ->
+                self.color = Some(c)
+                self.tables = Some(t)
+                return true
+            None -> ()
+
+        // A face whose glyphs are in a form PlutoVG cannot read would draw nothing for all of them.
+        if t.table("glyf").is_none() && t.table("CFF ").is_none() then return false
+
+        val face = plutovg.font_from_data(b, self.index) match
+            Some(f) -> f
+            None -> return false
+
+        for (thicken, lean) in [(false, false), (true, false), (false, true), (true, true)]
+            self.outlines.push(cut_of(face, thicken, lean, foreign = true))
+
+        self.tables = Some(t)
+        true
+    end ready
+
+    // The face's pictures, where it is a colour one.
+    private[ui] pictures(&self) -> Option[&ColorFont] = if self.ready() then self.color else None
+
+    // The face made to match a style, where it is one of outlines.
+    private[ui] outline(&self, style: FontStyle) -> Option[&Cut] =
+        if self.ready() && self.color.is_none() then Some(self.outlines[style.index()]) else None
+
+    // Whether the face has every character of `cluster` that draws anything.
+    private[ui] covers(&self, cluster: string) -> bool
+        if !self.ready() then return false
+
+        self.tables match
+            None -> false
+            Some(t) ->
+                for c in cluster.chars
+                    if !self.private_use && unassigned(u32(c)) then return false
+                    if !silent(u32(c)) && t.glyph(u32(c)) == 0 then return false
+
+                true
+    end covers
+end FallbackFont
+
+// A face that `read` answers the bytes of when it is first needed: a font file, or face `index` of a
+// collection. `None` from it, or bytes that are no font, is a face with nothing in it.
+//
+// **`private_use` is whether to look in it for the characters every font gives its own meaning to**, from
+// U+E000 and from U+F0000: right for an icon font a program chose, and wrong for one that happens to be on
+// the machine, whose picture for a character would be some other font's sign.
+fallback_font(read: &Fn() -> Option[[]const u8], index: int = 0, private_use: bool = true) -> &FallbackFont =
+    FallbackFont(read, index, private_use, false, None, buf(), None)
+
+private unassigned(c: u32) -> bool = c >= 0xE000 && c <= 0xF8FF || c >= 0xF0000
+
+// A character that says how its neighbours are drawn and draws nothing: the joiners and the variation
+// selectors. A face without one still has the character it is on.
+private[ui] silent(c: u32) -> bool =
+    c == 0x200C || c == 0x200D || c >= 0xFE00 && c <= 0xFE0F || c >= 0xE0100 && c <= 0xE01EF
+
+// Whether a cluster asks to be an emoji: with `U+FE0F`, as a flag, or by starting with a character that
+// is one unless told otherwise. Those are the wide ones among the symbols.
+private[ui] wants_picture(cluster: string) -> bool
+    var first = true
+    var answer = false
+
+    for c in cluster.chars
+        val u = u32(c)
+
+        if u == 0xFE0E then return false
+        if u == 0xFE0F then answer = true
+
+        if first
+            first = false
+
+            if u >= 0x1F000 && u <= 0x1FAFF || u >= 0x231A && u <= 0x2B55
+                answer = u >= 0x1F1E6 && u <= 0x1F1FF || char_columns(c) == 2
+
+    answer
+end wants_picture
