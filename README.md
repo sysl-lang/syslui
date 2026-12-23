@@ -610,10 +610,12 @@ inserts and scrolls to the caret.)
   on a new edit. `mark_saved()` records the save point, and `dirty()` is false again when undo or redo
   comes back to it.
 - **The keys**: arrows (Alt or Ctrl for words, Shift to extend), Home/End, PageUp/PageDown by the rows
-  shown, ⌘ with an arrow to a line's or the text's ends, Backspace/Delete, Tab as two spaces, Enter
-  keeping the line's indentation, and the shortcut key with `A C X V Z` (Shift+Z redoes). The clipboard
-  is the application's: `press` answers `Outcome.Copy`/`Cut`/`Paste` and `on_clipboard` is told.
-- **The pointer**: a tap places the caret, Shift extends, a drag selects, the wheel scrolls.
+  shown, ⌘ with an arrow to a line's or the text's ends, Backspace/Delete (Alt or Ctrl for a word, ⌘ with
+  Backspace for the line up to the caret), Tab as two spaces, Enter keeping the line's indentation, and
+  the shortcut key with `A C X V Z` (Shift+Z redoes; off a Mac Ctrl+Y does too). The clipboard is the
+  application's: `press` answers `Outcome.Copy`/`Cut`/`Paste` and `on_clipboard` is told.
+- **The pointer**: a tap places the caret, a double takes the word and a triple the row, Shift extends, a
+  drag selects by what the press took, the wheel scrolls.
   `reveal_line`, `select_range`, `scroll_by` and `find_next` drive it from a menu or a search box.
 - **Highlighting is a `LineHighlighter`**: one row at a time from the state the row above left, the
   state an `int` the highlighter hands out (equal states, equal ints). It is incremental and lazy: an
@@ -694,10 +696,9 @@ by weight. `scroll(child, offset, height)` keeps its height whatever the layout,
 
 ## Selecting text
 
-**The toolkit selects; the application copies.** A selection is geometry and state, which is what a
-view knows about; the clipboard belongs to the window system, which a view shouldn't reach. `sdl3`
-has `clipboard_text` / `set_clipboard_text`, and a program binding ⌘C reads the selection signal and
-hands the substring over.
+**In a `selectable` run the toolkit selects and the application copies**; a field and an area do both
+themselves. A run has no focus, so no key is its own. `sdl3` has `clipboard_text` / `set_clipboard_text`,
+and a program binding ⌘C reads the selection signal and hands the substring over.
 
 ```
 selectable(line, sel)                    // drag to select, highlight painted behind the run
@@ -771,10 +772,39 @@ code a `selectable` run uses.
 
 **A field and an area are one view.** They differ in how many rows they measure to and in what four
 keys mean — `Enter`, `Home`, `End` and the vertical arrows — and everything else is shared. **Both
-scroll to keep the caret in view and neither remembers how far**: the offset is computed from where
-the caret is, every frame, so text replaced from underneath cannot leave a field scrolled past the
-end of what it now holds. Nothing wraps: a long paragraph in an area is one line that scrolls
+scroll to keep the caret in view, and no further than that takes**, so the text stays still under a
+pointer placing the caret in it. Nothing wraps: a long paragraph in an area is one line that scrolls
 sideways, because wrapping means measuring candidate breaks over the whole run on every frame.
+
+### What a field does with the pointer and the keys (since 0.2.13)
+
+- **The pointer**: a press places the caret, a double takes the word and a triple the line, or all of a
+  field; a drag goes on by what the press took, and a press with Shift extends.
+- **The clipboard and undo**: the shortcut key with `A C X V Z`, Shift+Z to redo. Off a Mac Ctrl+Y,
+  Ctrl+Insert, Shift+Insert and Shift+Delete too. A paste into a field of one line turns its line breaks
+  into spaces. Typing is undone a word at a time, and 200 edits are kept.
+- **Moving and deleting**: arrows, with Alt or Ctrl by words and with ⌘ to the ends of the line or the
+  text; Backspace and Delete, with Alt or Ctrl a word; ⌘ with Backspace the line up to the caret. Up and
+  Down in an area aim for where the caret was drawn, over lines too short for it.
+
+**A field given the keyboard by the program has its text selected**, so that typing replaces it, which is
+what `c.take_focus(id)` or a Tab of the application's own means everywhere. **Behaviour change:** the caret
+used to be at the start and typing went in before the text. A program that wants it elsewhere says so after:
+`c.take_focus(id)` and then `c.edit(Selection(n, n))`. An area has the caret it was left with, and so has a
+press, which places it.
+
+**What a word is** is one rule for a move, a delete and a double-click, in fields, areas and the code
+editor: a Mac's own. Letters, digits and `_` together, with a full stop or an apostrophe between two letters
+or two digits, and a comma between two digits: `foo.bar`, `don't` and `1,000` are each one, `foo-bar` is
+two. A move goes past whatever is between words, and a double-click on a mark takes the mark.
+
+**The canvas keeps what a field remembers**, its scroll, its caret and its edits, by the field's id
+(`writing.sysl`), so a field scrolled out of sight finds them again. The text is still the application's: a
+signal written from outside is a text with nothing to undo.
+
+**A frame loop owes a field two things.** `c.board.share_clipboard(read, write)`, once, or what a field
+copies stays in the window; and `c.draw_on(vg)` when a resized window has a new surface, rather than a new
+canvas, which would lose the focus and the undo. `syslui-sdl` does both.
 
 ### Submit and cancel (since 0.1.16)
 
@@ -823,8 +853,9 @@ for p in c.keys()
 ```
 
 **Behaviour change:** a text field, an area and `apply` used to insert the letter of any chord that
-reached them, a `c` for a Ctrl+C no `on_event` had taken; now they leave the text as it was. The code
-editor did that for its shortcut key and does it now for all three modifiers.
+reached them, a `c` for a Ctrl+C no `on_event` had taken; now a chord is a shortcut of the field's or
+leaves the text as it was. The code editor did that for its shortcut key and does it now for all three
+modifiers.
 
 **On a Mac a field, an area and the code editor answer the system's own Ctrl keys** (since 0.2.13): A and E to the
 line's ends, F B N P for the arrows (Shift extends), D and H to delete forward and back, K to kill to
@@ -1190,6 +1221,7 @@ catches it is a `sysl build-c` of something that uses the toolkit, which is what
 - `sh/sysl/ui/image.sysl` — `Image`, the three fits, and the one drawing operation that is not a rectangle
 - `sh/sysl/ui/key.sysl` — `Key`, `Press`, and the focus the canvas keeps
 - `sh/sysl/ui/edit.sysl` — what a key does to a string and a caret, as a pure function
+- `sh/sysl/ui/writing.sysl` — what a field remembers between frames: its scroll, its caret, its undo
 - `sh/sysl/ui/field.sysl` — `text_field` and `text_area`: the geometry left over
 - `sh/sysl/ui/scroll.sysl` — where long-lived state lives, and the scrollbar
 - `sh/sysl/ui/canvas.sysl` — the `Canvas` trait a frame is drawn through and measured against; a
