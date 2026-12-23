@@ -1,6 +1,7 @@
 module sh.sysl.ui
 
 import sysl.buf.{Buf, buf}
+import sysl.unicode.graphemes_of
 
 // What a key does to a string and a caret, as a function of nothing else.
 //
@@ -192,10 +193,9 @@ private[ui] pair_at(s: string, at: usize) -> Option[(usize, usize, usize)]
     val bs = boundaries(s)
     val v = bs.view()
     val i = slot(v, at)
-    val b = s.bytes
-    val next = if v[i] >= s.len || b[v[i]] == u8('\n') then i else i + 1
+    val next = if v[i] >= s.len || breaks(s, v[i]) then i else i + 1
 
-    if next < 2 || b[v[next - 2]] == u8('\n') || b[v[next - 1]] == u8('\n') then None
+    if next < 2 || breaks(s, v[next - 2]) || breaks(s, v[next - 1]) then None
     else Some((v[next - 2], v[next - 1], v[next]))
 end pair_at
 
@@ -309,23 +309,31 @@ private moved(s: string, sel: Selection, to: usize, shift: bool) -> Edited =
 
 // Where each character starts, and the end of the string after them.
 //
-// **A continuation byte is one whose top two bits are `10`**, so a boundary is every byte that is
-// not one. That is the whole of UTF-8 that this file needs to know, it is a single pass, and it
-// answers every question below with an index rather than with arithmetic on offsets.
+// **A character is what a reader counts as one** (`sysl.unicode.graphemes_of`): a letter with the accents
+// written after it, an emoji joined of several, a CRLF. So no arrow stops inside one, and Backspace takes a
+// letter and its accent together, which is a Mac's rule. It is a single pass, and it answers every question
+// below with an index rather than with arithmetic on offsets.
 //
 // **This and the steps below are module-wide** because `document.sysl` moves a caret within one of
 // its rows by exactly these rules: an editor's row is an area's line, and a second copy of the walk
 // would be a second place for a character to be cut in half.
 private[ui] boundaries(s: string) -> Buf[usize]
     var bs: Buf[usize] = buf()
-    val b = s.bytes
+    var at = 0usize
 
-    for i in 0..<b.len
-        if (b[i] & 0xC0) != 0x80 then bs.push(i)
+    for g in graphemes_of(s.bytes)
+        bs.push(at)
+        at += g.len
 
     bs.push(s.len)
     bs
 end boundaries
+
+// Whether the character at byte `at` is a line break, a CRLF being one too.
+private breaks(s: string, at: usize) -> bool
+    val b = s.bytes
+
+    b[at] == u8('\n') || (b[at] == u8('\r') && at + 1 < b.len && b[at + 1] == u8('\n'))
 
 // Which boundary `at` is, or the one before it if a stale offset has landed inside a character.
 private[ui] slot(bs: []const usize, at: usize) -> usize
@@ -337,11 +345,12 @@ private[ui] slot(bs: []const usize, at: usize) -> usize
     i
 end slot
 
-// The boundary before `at`, and the one after it. Both stop at the ends rather than wrapping.
+// The boundary before `at`, and the one after it. Both stop at the ends rather than wrapping. An offset
+// inside a character has that character's own start and end either side of it.
 private[ui] step_left(s: string, bs: []const usize, at: usize) -> usize
     val i = slot(bs, at)
 
-    if i == 0 then 0usize else bs[i - 1]
+    if bs[i] < at || i == 0 then bs[i] else bs[i - 1]
 end step_left
 
 private[ui] step_right(s: string, bs: []const usize, at: usize) -> usize
@@ -444,7 +453,7 @@ end word_right
 // What kind of character a double-click takes a run of: a space, or one of a word. A line break is
 // neither, so no word crosses one, and nor is a mark, which is taken by itself.
 private kind_at(s: string, bs: []const usize, k: usize) -> int =
-    if s.bytes[bs[k]] == u8('\n') then 0
+    if breaks(s, bs[k]) then 0
     elif blank(s, bs, k) then 1
     elif in_word(s, bs, k) then 2
     else 3

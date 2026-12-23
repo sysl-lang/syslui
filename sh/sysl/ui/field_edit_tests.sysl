@@ -308,6 +308,59 @@ private what_joins_two_letters_joins_nothing_else()
     assert_eq(words_in("a\u{2014}b"), "[a][\u{2014}][b]")
 end what_joins_two_letters_joins_nothing_else
 
+// A letter and its accent written as two characters, and a family of three joined into one emoji.
+private val ACCENTED: string = "ae\u{301}b"
+private val FAMILY: string = "a\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}b"
+
+@test
+private what_a_reader_counts_as_one_character_is_one()
+    for (s, stop) in [(ACCENTED, 4usize), (FAMILY, 19usize)]
+        for multiline in [false, true]
+            assert(apply(s, at(1), press(Key.Right), multiline).sel == at(stop), "over all of it")
+            assert(apply(s, at(stop), press(Key.Left), multiline).sel == at(1), "and back")
+            assert(apply(s, at(1), press(Key.Right, shift = true), multiline).sel == Selection(1, stop))
+            assert(apply(s, at(stop), press(Key.Backspace), multiline) == Edited("ab", at(1)), "whole")
+            assert(apply(s, at(1), press(Key.Delete), multiline) == Edited("ab", at(1)))
+
+        // An offset the program left inside one goes to its ends.
+        assert(apply(s, at(2), press(Key.Left)).sel == at(1))
+        assert(apply(s, at(2), press(Key.Right)).sel == at(stop))
+
+        val d = document(s)
+
+        d.go(0, 1)
+        d.horizontal(1)
+        assert_eq(d.caret().col, int(stop))
+        d.horizontal(-1)
+        assert_eq(d.caret().col, 1)
+        d.go(0, 2)
+        assert_eq(d.caret().col, 1, "and no caret is put inside one")
+        d.go(0, int(stop))
+        d.erase(-1)
+        assert_eq(d.text(), "ab")
+        d.undo()
+        assert_eq(d.text(), s)
+        d.go(0, 1)
+        d.erase(1)
+        assert_eq(d.text(), "ab")
+end what_a_reader_counts_as_one_character_is_one
+
+@test
+private an_accent_is_part_of_its_word()
+    assert(word_at("xe\u{301}y z", 1) == Selection(0, 5))
+    assert_eq(stops("e\u{301}t e\u{301}"), "4 8 | 5 0")
+    assert(pair_at(ACCENTED, 4) == Some((1usize, 4usize, 5usize)), "and changes places with its letter")
+
+@test
+private a_crlf_is_one_break()
+    val s = "one\r\ntwo"
+
+    assert(apply(s, at(3), press(Key.Right), true).sel == at(5))
+    assert(apply(s, at(5), press(Key.Backspace), true) == Edited("onetwo", at(3)))
+    assert(word_at(s, 3) == Selection(0, 3))
+    assert(pair_at(s, 3) == Some((1usize, 2usize, 3usize)), "nothing is swapped over it")
+end a_crlf_is_one_break
+
 @test
 private a_press_held_still_selects_no_further()
     val a = text_area(signal("one\ntwo\nthree\nfour\nfive\nsix"), 1)

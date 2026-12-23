@@ -802,7 +802,8 @@ press, which places it.
 **What a word is** is one rule for a move, a delete and a double-click, in fields, areas and the code
 editor: a Mac's own. Letters, digits and `_` together, with a full stop or an apostrophe between two letters
 or two digits, and a comma between two digits: `foo.bar`, `don't` and `1,000` are each one, `foo-bar` is
-two. A move goes past whatever is between words, and a double-click on a mark takes the mark.
+two. A character is what a reader counts as one, so no arrow stops between a letter and its accent or inside
+a joined emoji, and Backspace takes either whole. A move goes past whatever is between words, and a double-click on a mark takes the mark.
 
 **The canvas keeps what a field remembers**, its scroll, its caret and its edits, by the field's id
 (`writing.sysl`), so a field scrolled out of sight finds them again. The text is still the application's: a
