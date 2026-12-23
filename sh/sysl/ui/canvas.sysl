@@ -54,6 +54,11 @@ trait Canvas
     // Draw a run of text with its top-left at `r`, clipped to `r`.
     text(*self, r: Rect, t: string)
 
+    // Draw `t` as `text` does, but keep it to the width of `r` where it comes from a fallback face, whose
+    // advance is its own: it is centred, and drawn smaller where it is too wide. This is how a grid of
+    // cells places a character its face lacks: `r` is the one or two cells the character has.
+    text_in(*self, r: Rect, t: string) = self.text(r, t)
+
     // Outline a rectangle, `width` pixels thick, drawn **inside** `r` and rounded by `radius`.
     //
     // Inside rather than centred on the edge, so a bordered view occupies exactly the rectangle

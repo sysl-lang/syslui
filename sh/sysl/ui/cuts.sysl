@@ -3,6 +3,7 @@ module sh.sysl.ui
 import sysl.buf.{Buf, buf}
 import sysl.container.{Map, map}
 import sysl.slices.as_ptr
+import sysl.unicode.graphemes_of
 import sh.sysl.plutovg
 import sh.sysl.plutovg.c as native
 
@@ -18,9 +19,10 @@ import sh.sysl.plutovg.c as native
 // on its grid. A face of its own has its own advances, which in a monospaced family are the same
 // ones; nothing here can make that true of a family where they are not.
 //
-// **A character the style's own face lacks comes from the regular face, made to match**, one
-// character at a time. PlutoVG looks no further than the face it is given, so a character the regular
-// face lacks too is that face's missing-character box, as it is in regular text.
+// **A character the style's own face lacks comes from the regular face, made to match**, and one that
+// lacks too comes from the canvas's fallbacks, made to match the same way; see `FallbackFont`. PlutoVG
+// looks no further than the face it is given, so all of that is done here. A character none of them
+// has is the regular face's missing-character box.
 
 // How much a made bold adds to a stem, and how far a made italic leans, as fractions of the size and
 // of the height. The first is what FreeType's emboldening adds; the second is twelve degrees.
@@ -41,8 +43,14 @@ private[ui] struct Cut
     // Whether the face is one the program gave for a style, and so may lack what the regular one has.
     own: bool
 
+    // Whether it is a fallback's, whose advances are nothing to do with the regular face's.
+    foreign: bool
+
     // Which characters `face` has, asked once each.
     has: Map[u32, bool]
+
+    // Whether that is all of ASCII, once it has been asked.
+    ascii: Option[bool]
 
     // How far `t` advances at `pt`.
     private[ui] advance(&self, vg: &plutovg.Canvas, t: string, pt: f32) -> f32
@@ -97,106 +105,401 @@ private[ui] struct Cut
         self.has.put(c, known)
         known
     end covers
+
+    // Whether the face has every character of `s`; those that draw nothing are let off where `loose`.
+    private all(&self, vg: &plutovg.Canvas, s: string, loose: bool) -> bool
+        val b = s.bytes
+        var at = 0usize
+
+        for c in s.chars
+            val next = next_char(b, at)
+
+            // A control character is nobody's to draw, and no other face is looked in for one.
+            if u32(c) >= 0x20 && !(loose && silent(u32(c))) && !self.covers(vg, u32(c), s[at..<next]) then return false
+
+            at = next
+
+        true
+    end all
+
+    // Whether the face has all of ASCII, asked once: then a run of nothing else needs no more asking.
+    private latin(&self, vg: &plutovg.Canvas) -> bool
+        self.ascii match
+            Some(known) -> return known
+            None -> ()
+
+        val known = self.all(vg, ASCII, false)
+
+        self.ascii = Some(known)
+        known
+    end latin
+
+    // `s` without the characters that draw nothing and that the face would draw its box for.
+    private quiet(&self, vg: &plutovg.Canvas, s: string) -> string
+        val b = s.bytes
+        var out = ""
+        var at = 0usize
+
+        for c in s.chars
+            val next = next_char(b, at)
+
+            if !silent(u32(c)) || self.covers(vg, u32(c), s[at..<next]) then out = out + s[at..<next]
+
+            at = next
+
+        out
+    end quiet
 end Cut
+
+private const ASCII: string = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+
+// What a piece is drawn with: the outlines of one face, or a colour face's pictures.
+private enum With
+    Outlines(cut: &Cut)
+    Pictures(face: &ColorFont, glyphs: Buf[usize])
+end With
 
 // A stretch of a run that comes out of one face.
 private struct Piece
-    cut: &Cut
+    with_: With
     text: string
+
+    private advance(&self, vg: &plutovg.Canvas, pt: f32) -> f32 =
+        self.with_ match
+            Outlines(cut) -> cut.advance(vg, self.text, pt)
+            Pictures(face, glyphs) -> face.advance(glyphs, pt)
+
+    private draw(&self, vg: &plutovg.Canvas, x: f32, y: f32, pt: f32) -> f32
+        self.with_ match
+            Outlines(cut) -> cut.draw(vg, self.text, x, y, pt)
+            Pictures(face, glyphs) ->
+                var m: [6]f32
+
+                native.canvas_get_matrix(vg.handle, &m[0])
+                face.draw(vg, glyphs, x, y, pt, f32(native_pixel_scale(m[..])))
+                face.advance(glyphs, pt)
+    end draw
 end Piece
+
+// How many different runs are remembered cut up before they are forgotten and begun again.
+private const REMEMBERED: usize = 4096
 
 // The four styles' faces, indexed by `FontStyle.index`, and the regular face made into each.
 private[ui] struct Cuts
     styled: Buf[&Cut]
     made: Buf[&Cut]
 
+    // The faces to look in for what the regular one lacks, the first looked in first.
+    fallbacks: []const &FallbackFont
+
+    // Runs already cut up, for each style.
+    private mixed: Buf[Map[string, Buf[&Piece]]]
+
     // How far `t` advances in `style` at `pt`.
     private[ui] advance(self, vg: &plutovg.Canvas, style: FontStyle, t: string, pt: f32) -> f32
         val cut = self.styled[style.index()]
 
-        if !cut.own then return cut.advance(vg, t, pt)
+        if self.simple(vg, cut, t) then return cut.advance(vg, t, pt)
 
         var w: f32 = 0.0
 
         for p in self.pieces(vg, style, t)
-            w += p.cut.advance(vg, p.text, pt)
+            w += p.advance(vg, pt)
 
         w
     end advance
+
+    // Whether all of `t` comes out of `cut`, as nearly every run does.
+    private simple(self, vg: &plutovg.Canvas, cut: &Cut, t: string) -> bool
+        if self.fallbacks.len == 0 && !cut.own then return true
+
+        for b in t.bytes
+            if b >= 0x80 then return cut.all(vg, t, false)
+
+        cut.latin(vg) || cut.all(vg, t, false)
+    end simple
+
+    // Draw `t` inside the box from `(x, top)` to `w` across and `h` down, its baseline at `y`.
+    //
+    // **A run the regular faces have is drawn as it always is, from the left.** One from another face has
+    // that face's advance, which is nobody's grid: it is centred in the box, and drawn smaller about its
+    // baseline where the box is too narrow for it. A Powerline separator is stretched to the box, since
+    // its whole purpose is to meet the cells beside it.
+    private[ui] fit(self, vg: &plutovg.Canvas, style: FontStyle, t: string, x: f32, top: f32, w: f32, h: f32,
+                    y: f32, pt: f32)
+        val cut = self.styled[style.index()]
+
+        if self.simple(vg, cut, t)
+            cut.draw(vg, t, x, y, pt)
+            return
+
+        val all = self.pieces(vg, style, t)
+        var needs: f32 = 0.0
+        var foreign = false
+
+        for p in all.view()
+            needs += p.advance(vg, pt)
+
+            p.with_ match
+                Outlines(c) -> if c.foreign then foreign = true
+                Pictures(_, _) -> foreign = true
+
+        if !foreign || needs <= 0.0
+            self.draw(vg, style, t, x, y, pt)
+            return
+
+        if all.len() == 1 && separator(t)
+            all[0].with_ match
+                Outlines(c) ->
+                    vg.set_font(c.face, pt)
+
+                    val ink = vg.text_extents(t).bounds
+
+                    if ink.w > 0.0 && ink.h > 0.0
+                        vg.translate(x, top)
+                        vg.scale(w / ink.w, h / ink.h)
+                        vg.translate(-ink.x, -ink.y)
+                        vg.fill_text(t, 0.0, 0.0)
+                        return
+                Pictures(_, _) -> ()
+
+        val size = if needs > w then pt * w / needs else pt
+        val wide = if needs > w then w else needs
+
+        self.draw(vg, style, t, x + (w - wide) / 2.0, y, size)
+    end fit
 
     // Draw `t` in `style` from the baseline point `(x, y)`, in the paint already set. The stroke's
     // width, join and dash are left changed, so a caller saves the canvas around it.
     private[ui] draw(self, vg: &plutovg.Canvas, style: FontStyle, t: string, x: f32, y: f32, pt: f32)
         val cut = self.styled[style.index()]
 
-        if !cut.own
+        if self.simple(vg, cut, t)
             cut.draw(vg, t, x, y, pt)
             return
 
         var at = x
 
         for p in self.pieces(vg, style, t)
-            at += p.cut.draw(vg, p.text, at, y, pt)
+            at += p.draw(vg, at, y, pt)
+
+        // The canvas keeps the last face it was given, and a fallback's bytes go when this does.
+        vg.set_font(cut.face, pt)
     end draw
 
-    // `t` cut where the face changes, for a style with a face of its own.
-    private pieces(self, vg: &plutovg.Canvas, style: FontStyle, t: string) -> Buf[Piece]
-        val cut = self.styled[style.index()]
-        var out: Buf[Piece] = buf()
-        val spare = self.made[style.index()]
-        val b = t.bytes
-        var from = 0usize
-        var at = 0usize
-        var mine = true
+    // `t` cut where the face changes, remembered.
+    private pieces(self, vg: &plutovg.Canvas, style: FontStyle, t: string) -> Buf[&Piece]
+        val i = style.index()
 
-        for c in t.chars
-            val next = next_char(b, at)
-            val here = cut.covers(vg, u32(c), t[at..<next])
+        self.mixed[i].get(t) match
+            Some(known) -> return known
+            None -> ()
 
-            if here != mine
-                if at > from then out.push(Piece(if mine then cut else spare, t[from..<at]))
+        val out = self.split(vg, style, t)
 
-                from = at
-                mine = here
+        if self.mixed[i].len() >= REMEMBERED then self.mixed[i] = map()
 
-            at = next
-
-        if t.len > from then out.push(Piece(if mine then cut else spare, t[from..<t.len]))
-
+        self.mixed[i].put(t, out)
         out
     end pieces
+
+    // **Cut between characters as a reader counts them, never inside one**, so that an accent comes out
+    // of the face its letter does, and a flag is one flag.
+    private split(self, vg: &plutovg.Canvas, style: FontStyle, t: string) -> Buf[&Piece]
+        val cut = self.styled[style.index()]
+        val spare = self.made[style.index()]
+        val out: Buf[&Piece] = buf()
+        val ends: Buf[usize] = buf()
+        var at = 0usize
+
+        for g in graphemes_of(t.bytes)
+            at += g.len
+            ends.push(at)
+
+        // The stretch being gathered: where it began, and whether it is the style's own face's.
+        var from = 0usize
+        var mine = true
+        var i = 0usize
+
+        at = 0
+
+        while i < ends.len()
+            val s = t[at..<ends[i]]
+            val own = cut.all(vg, s, false)
+
+            if own || spare.all(vg, s, false) || self.fallbacks.len == 0
+                if own != mine
+                    if at > from then out.push(Piece(Outlines(if mine then cut else spare), t[from..<at]))
+
+                    from = at
+                    mine = own
+
+                at = ends[i]
+                i += 1
+                continue
+
+            if at > from then out.push(Piece(Outlines(if mine then cut else spare), t[from..<at]))
+
+            val n = self.foreign(vg, style, t, at, ends, i, out)
+
+            i += n
+            at = ends[i - 1]
+            from = at
+            mine = true
+        end while
+
+        if t.len > from then out.push(Piece(Outlines(if mine then cut else spare), t[from..<t.len]))
+
+        out
+    end split
+
+    // Push what is drawn for the cluster at `i`, which the regular faces lack, and for as many after it as
+    // go with it; answer how many that was.
+    //
+    // **One face for the whole of a word where one has it**, though an earlier face has some of it: Han
+    // characters are drawn differently for Japanese and Chinese, and a word from both looks misprinted.
+    private foreign(self, vg: &plutovg.Canvas, style: FontStyle, t: string, at: usize, ends: Buf[usize], i: usize,
+                    out: Buf[&Piece]) -> usize
+        val s = t[at..<ends[i]]
+
+        if wants_picture(s) && self.picture(s, out) then return 1
+
+        for cut in [self.styled[style.index()], self.made[style.index()]]
+            if cut.all(vg, s, true)
+                out.push(Piece(Outlines(cut), cut.quiet(vg, s)))
+                return 1
+
+        // The word: up to the next cluster that is a picture or that the regular faces have.
+        var stop = i + 1
+
+        while stop < ends.len()
+            val next = t[ends[stop - 1]..<ends[stop]]
+
+            if wants_picture(next) || self.styled[style.index()].all(vg, next, true) ||
+               self.made[style.index()].all(vg, next, true)
+                break
+
+            stop += 1
+
+        var best: Option[&Cut] = None
+        var most = 0usize
+
+        for f in self.fallbacks
+            if most == stop - i then break
+
+            f.outline(style) match
+                None -> ()
+                Some(cut) ->
+                    var n = 0usize
+
+                    var start = at
+
+                    while i + n < stop && f.covers(t[start..<ends[i + n]])
+                        start = ends[i + n]
+                        n += 1
+
+                    if n > most
+                        most = n
+                        best = Some(cut)
+
+        best match
+            Some(cut) ->
+                out.push(Piece(Outlines(cut), loud(t[at..<ends[i + most - 1]])))
+                return most
+            None -> ()
+
+        if self.picture(s, out) then return 1
+
+        // No face has it: the regular one's box.
+        out.push(Piece(Outlines(self.made[style.index()]), self.made[style.index()].quiet(vg, s)))
+        1
+    end foreign
+
+    // Push `s` as the pictures of the first colour face that has them.
+    private picture(self, s: string, out: Buf[&Piece]) -> bool
+        for f in self.fallbacks
+            f.pictures() match
+                None -> ()
+                Some(face) ->
+                    val g = face.glyphs(s)
+
+                    if g.len() > 0
+                        out.push(Piece(Pictures(face, g), s))
+                        return true
+
+        false
+    end picture
 end Cuts
+
+// `s` without the characters that draw nothing: a fallback is not asked whether it has them.
+private loud(s: string) -> string
+    val b = s.bytes
+    var out = ""
+    var from = 0usize
+    var at = 0usize
+
+    for c in s.chars
+        val next = next_char(b, at)
+
+        if silent(u32(c))
+            out = out + s[from..<at]
+            from = next
+
+        at = next
+
+    if from == 0 then s else out + s[from..<s.len]
+end loud
+
+// Whether `t` is one of the Powerline separators, which are drawn to meet the cells beside them.
+private separator(t: string) -> bool
+    var n = 0
+    var all = true
+
+    for c in t.chars
+        n += 1
+
+        if u32(c) < 0xE0B0 || u32(c) > 0xE0BF then all = false
+
+    all && n == 1
+end separator
 
 // The faces a canvas has, put to the four styles. A bold italic with no face of its own leans the bold
 // one, or thickens the italic one, before it does both to the regular.
 private[ui] cuts(face: &plutovg.Font, bold: Option[&plutovg.Font], italic: Option[&plutovg.Font],
-                 bold_italic: Option[&plutovg.Font]) -> Cuts
-    val made = [Cut(face, false, false, false, map()), Cut(face, true, false, false, map()),
-                Cut(face, false, true, false, map()), Cut(face, true, true, false, map())]
+                 bold_italic: Option[&plutovg.Font], fallbacks: []const &FallbackFont) -> Cuts
+    val made = [cut_of(face), cut_of(face, thicken = true), cut_of(face, lean = true),
+                cut_of(face, thicken = true, lean = true)]
     val both = bold_italic match
-        Some(f) -> Cut(f, false, false, true, map())
+        Some(f) -> cut_of(f, own = true)
         None -> bold match
-            Some(f) -> Cut(f, false, true, true, map())
+            Some(f) -> cut_of(f, lean = true, own = true)
             None -> italic match
-                Some(f) -> Cut(f, true, false, true, map())
+                Some(f) -> cut_of(f, thicken = true, own = true)
                 None -> made[3]
     var styled: Buf[&Cut] = buf()
     var spare: Buf[&Cut] = buf()
 
-    for i in 0..<4 do spare.push(made[i])
+    var mixed: Buf[Map[string, Buf[&Piece]]] = buf()
+
+    for i in 0..<4
+        spare.push(made[i])
+        mixed.push(map())
 
     styled.push(made[0])
     styled.push(own_or(bold, made[1]))
     styled.push(own_or(italic, made[2]))
     styled.push(both)
 
-    Cuts(styled, spare)
+    Cuts(styled, spare, fallbacks, mixed)
 end cuts
 
 private own_or(face: Option[&plutovg.Font], made: &Cut) -> &Cut =
     face match
-        Some(f) -> Cut(f, false, false, true, map())
+        Some(f) -> cut_of(f, own = true)
         None -> made
+
+private[ui] cut_of(face: &plutovg.Font, thicken: bool = false, lean: bool = false, own: bool = false,
+                   foreign: bool = false) -> &Cut = Cut(face, thicken, lean, own, foreign, map(), None)
 
 // The matrix `m` with a lean put before it, about the height `y`: a point above it moves right by
 // `LEAN` of the distance, and one below it moves left.
