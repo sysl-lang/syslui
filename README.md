@@ -111,7 +111,7 @@ moment a view knows its rectangle and can ask the canvas about it. That is Swift
 exactly, arrived at from the other direction:
 
 ```
-reactive(i -> text(label)
+reactive((i, t) -> text(label)
     .foreground(WHITE)
     .padding(8)
     .background(if i.pressed() then sunk else lifted, 6)).on_tap(f)
@@ -121,7 +121,8 @@ reactive(i -> text(label)
 relayout the row under the cursor and shove its neighbours out from under the pointer.
 
 The modifiers are `padding`, `background(color, radius)`, `border(color, width, radius)`,
-`foreground(color)`, `frame` and `on_tap`. A border is drawn **inside** the rectangle layout already
+`foreground(color)`, `frame` and `on_tap(f, id)`, whose optional `id` [lets the keyboard reach the
+view](#buttons-and-the-rest-from-the-keyboard). A border is drawn **inside** the rectangle layout already
 settled on, so adding one moves nothing. Text colour is canvas state rather than a parameter on
 `text`, which is what lets a styled view set the ink around whatever it wraps.
 
@@ -891,11 +892,22 @@ button("Save", save, id = 4)
 
 Space and Enter press the one that has the keyboard, once for each time the key goes down, and it looks
 pressed while the key is held. A ring says which it is, in `t.ring()`, the theme's
-primary as light as an outlined button's label: on the edge of a filled or a soft button, and just outside
-anything else. In a `radio_group`
+primary as light as an outlined button's label: on the edge of a filled or a soft button and of a view given
+`on_tap`, and just outside anything else. In a `radio_group`
 the arrows choose, wrapping round, and the whole group is one place to the keyboard; a `radio` on its own
 does not know its siblings, so each has its own `id` and the arrows do nothing. `on_change` is called for a
 key as for a tap.
+
+**`.on_tap(f, id)` does the same for any view**, such as a cell of a table or of a board:
+
+```
+spacer().background(if alive then lit else dim).frame(20, 20).on_tap(() -> flip(x, y), id = 1 + x + y * across)
+```
+
+Its ring is drawn inside its own rectangle, over what it shows, so cells that touch cover none of it and the
+edge of the window cuts none of it off. A modifier written after `on_tap` draws over the ring, so a `border`
+goes before it. To look pressed while a key is held, the view asks `i.pressed()` in a `reactive`, as for the
+pointer. With no id it is reached by the pointer alone and is drawn as it always was.
 
 **`c.focus_next()` and `c.focus_previous()` move the keyboard** through the views with an id, in the order
 the last frame drew them: fields, editors and sliders too, wrapping round, passing over a disabled button,

@@ -302,8 +302,17 @@ trait View
     // saves: it says that input composes with the chain the same way drawing does, so anything is
     // tappable and a button is a composition rather than a type. `button` below is three links and
     // no new view.
+    //
+    // **With an `id` the keyboard reaches it too**, as it does a button: a cell of a table or of a
+    // board, say. `focus_next` stops at it, Space and Enter call `f`, and a click gives it the keyboard.
+    //
+    //     spacer().background(color).frame(20, 20).on_tap(() -> flip(x, y), id = 1 + x + y * across)
+    //
+    // The ring is then drawn inside this view's own rectangle, over what it shows, so that a neighbour
+    // touching it covers none of it and the edge of the window cuts none of it off.
     @answers(f)
-    on_tap(&self, f: &Fn() -> unit) -> &View = Tappable(self, f, TAPPABLE, false)
+    on_tap(&self, f: &Fn() -> unit, id: int = NOBODY) -> &View =
+        Tappable(self, f, TAPPABLE, false, id, framed = true)
 
     // Give this view a stable name, which a `snapshot` reports and a lookup finds.
     //
@@ -551,8 +560,10 @@ struct Tappable
     // slider's is**: with no id it takes no keys, is passed over by `focus_next` and draws nothing more.
     id: int = NOBODY
 
-    // Is its face a ground of its own, whose edge the ring then takes the place of? A filled or a soft
-    // button's is, and a label with a mark beside it has none, so its ring goes round the outside.
+    // Does the ring go on its own edge, inside its rectangle? A filled or a soft button's does, its face
+    // being a ground whose edge the ring takes the place of, and so does that of a view given `on_tap`,
+    // whose neighbours may touch it. A label with a mark beside it has no edge, so its ring goes round
+    // the outside. Nothing but the ring asks this.
     framed: bool = false
 
     // The group it is an option of, whose chosen one alone answers to `id`.

@@ -1,0 +1,427 @@
+module sh.sysl.ui
+@tests
+
+import sh.sysl.plutovg
+import sysl.buf.{Buf, buf}
+import sysl.seq.{Sequence, generate}
+
+// ## `on_tap` with an id: a view the keyboard can reach
+
+private val PAGE: Rect = Rect(0, 0, 400, 400)
+
+private val FACE: u32 = 0x204060
+
+private counts(n: &Signal[int]) -> &Fn() -> unit = () -> n.set(n.read() + 1)
+
+private nothing() -> &Fn() -> unit = () -> ()
+
+private face() -> &View = spacer().background(FACE).frame(20, 20)
+
+private cell(id: int, f: &Fn() -> unit) -> &View = face().on_tap(f, id)
+
+// Three across and two down, touching, with the ids 1 to 6.
+private board(f: &Fn() -> unit) -> &View =
+    column([row([cell(1, f), cell(2, f), cell(3, f)], 0), row([cell(4, f), cell(5, f), cell(6, f)], 0)], 0)
+
+// A frame in `at`, and then whoever has the keyboard.
+private drawn(v: &View, c: *Recorder, at: Rect = PAGE) -> int
+    c.ops = buf()
+    c.taps.reset()
+    render(v, c, at)
+    c.focus()
+end drawn
+
+private stroked(r: Rect, color: u32, width: int, radius: int) -> string
+    var c = recorder()
+
+    c.stroke(r, color, width, radius)
+    c.dump()
+
+// The ring of a view at `r`, with the line of the ground inside it.
+private ring_in(r: Rect) -> string
+    val t = dark()
+
+    stroked(grown(r, -2), t.ground, 1, t.radius - 2) + stroked(r, t.ring(), 2, t.radius)
+
+private rings(c: *Recorder) -> int
+    var n = 0
+
+    for op in c.ops.view()
+        if op.starts_with("stroke") && op.contains(" w2") then n += 1
+
+    n
+end rings
+
+// Tab and Shift+Tab as a program's root view gives them their meaning.
+private struct Tabs
+    child: &View
+
+impl View for Tabs
+    measure(&self, c: *Canvas, avail: Size) -> Size = self.child.measure(c, avail)
+
+    paint(&self, c: *Canvas, r: Rect)
+        var tabbed = false
+
+        for p in c.keys()
+            if p.key == Key.Tab
+                tabbed = true
+                if p.shift then c.focus_previous() else c.focus_next()
+
+        if tabbed then c.keys_spent()
+
+        self.child.paint(c, r)
+    end paint
+
+// ### The keys
+
+@test
+private tab_stops_at_it_among_buttons_and_fields()
+    val v: &View = Tabs(column([button("a", nothing(), id = 7), cell(3, nothing()), face().on_tap(nothing()),
+                                text_field(signal(""), 9), cell(5, nothing()), button("b", nothing(), id = 1)], 0))
+    var c = recorder()
+
+    drawn(v, &c)
+
+    for want in [7, 3, 9, 5, 1, 7]
+        c.key(press(Key.Tab))
+        assert_eq(drawn(v, &c), want, "in the order drawn, past the one with no id, and round")
+
+    for want in [1, 5, 9, 3, 7]
+        c.key(press(Key.Tab, shift = true))
+        assert_eq(drawn(v, &c), want, "and back")
+end tab_stops_at_it_among_buttons_and_fields
+
+@test
+private space_and_enter_call_the_function_of_the_focused_one()
+    val a = signal(0)
+    val b = signal(0)
+    val v = row([cell(1, counts(a)), cell(2, counts(b))], 0)
+    var c = recorder()
+
+    c.key(typed(" "))
+    drawn(v, &c)
+    assert_eq(a.read() + b.read(), 0, "nobody has the keyboard")
+    c.take_focus(2)
+    drawn(v, &c)
+    c.key(typed(" "))
+    drawn(v, &c)
+    assert_eq(b.read(), 1)
+    c.key(press(Key.Enter))
+    drawn(v, &c)
+    assert_eq(b.read(), 2)
+    drawn(v, &c)
+    assert_eq(b.read(), 2, "a key belongs to one frame")
+    c.key(press(Key.Enter, ctrl = true))
+    c.key(typed("x"))
+    drawn(v, &c)
+    assert_eq(b.read(), 2, "a chord and a letter press nothing")
+    assert_eq(a.read(), 0, "and never the other")
+end space_and_enter_call_the_function_of_the_focused_one
+
+@test
+private it_looks_pressed_while_the_key_is_down()
+    val lit = reactive((i, t) -> spacer().background(if i.pressed() then 0xFF0000 else FACE).frame(20, 20))
+    val v = lit.on_tap(nothing(), 1)
+    var c = recorder()
+
+    drawn(v, &c)
+    c.take_focus(1)
+    drawn(v, &c)
+
+    val rest = c.dump()
+
+    c.key(typed(" "))
+    drawn(v, &c)
+    assert(c.dump() != rest)
+    c.key_up(Key.Typed(" "))
+    drawn(v, &c)
+    assert_eq(c.dump(), rest)
+end it_looks_pressed_while_the_key_is_down
+
+// ### The click
+
+@test
+private a_click_gives_it_the_keyboard_and_calls_the_function_once()
+    val n = signal(0)
+    val v = board(counts(n))
+    val at = Rect(0, 0, 60, 40)
+    var c = recorder()
+
+    drawn(v, &c, at)
+    c.point(30, 30, true)
+    assert_eq(drawn(v, &c, at), 5, "at the press")
+    c.release(30, 30)
+    assert_eq(drawn(v, &c, at), 5)
+    drawn(v, &c, at)
+    assert_eq(n.read(), 1)
+    c.focus_next()
+    assert_eq(c.focus(), 6, "and Tab goes on from there")
+end a_click_gives_it_the_keyboard_and_calls_the_function_once
+
+@test
+private a_click_on_one_with_no_id_leaves_nobody_with_the_keyboard()
+    val n = signal(0)
+    val v = row([cell(1, nothing()), face().on_tap(counts(n))], 0)
+    val at = Rect(0, 0, 40, 20)
+    var c = recorder()
+
+    drawn(v, &c, at)
+    c.take_focus(1)
+    drawn(v, &c, at)
+    c.point(30, 10, true)
+    assert_eq(drawn(v, &c, at), NOBODY)
+    c.release(30, 10)
+    drawn(v, &c, at)
+    assert_eq(n.read(), 1)
+end a_click_on_one_with_no_id_leaves_nobody_with_the_keyboard
+
+// The inner one is the one the eye says was clicked, and so is the one with the keyboard.
+@test
+private one_inside_another_is_its_own_stop_and_takes_its_own_click()
+    val outer = signal(0)
+    val inner = signal(0)
+    val v = column([cell(2, counts(inner)), spacer().frame(60, 20)], 0).on_tap(counts(outer), 1)
+    val at = Rect(0, 0, 60, 40)
+    var c = recorder()
+
+    drawn(v, &c, at)
+    c.point(10, 10, true)
+    assert_eq(drawn(v, &c, at), 2)
+    c.release(10, 10)
+    drawn(v, &c, at)
+    assert(inner.read() == 1 && outer.read() == 0)
+    c.key(typed(" "))
+    drawn(v, &c, at)
+    assert(inner.read() == 2 && outer.read() == 0, "nor does the key reach the outer one")
+    c.point(10, 30, true)
+    assert_eq(drawn(v, &c, at), 1)
+    c.release(10, 30)
+    drawn(v, &c, at)
+    assert(inner.read() == 2 && outer.read() == 1)
+end one_inside_another_is_its_own_stop_and_takes_its_own_click
+
+// ### The ring
+
+@test
+private the_ring_is_the_last_thing_a_view_draws_and_inside_its_rectangle()
+    val r = Rect(100, 50, 20, 20)
+    val v = cell(1, nothing())
+    var c = recorder()
+
+    drawn(v, &c, r)
+
+    val rest = c.dump()
+
+    c.take_focus(1)
+    drawn(v, &c, r)
+    assert_eq(c.dump(), rest + ring_in(r))
+end the_ring_is_the_last_thing_a_view_draws_and_inside_its_rectangle
+
+private some_face() -> &plutovg.Font
+    val found = ["/System/Library/Fonts/Supplemental/Arial.ttf",
+                 "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]
+    var face: Option[&plutovg.Font] = None
+
+    for i in 0..<found.len
+        if face.is_none() then face = plutovg.font(found[i])
+
+    assert(face.is_some(), "a face to measure with")
+    face.unwrap()
+end some_face
+
+private argb(s: &plutovg.Surface, x: int, y: int) -> u32
+    val d = s.data()
+    val at = usize(y * s.stride() + x * 4)
+
+    u32(d[at]) | (u32(d[at + 1]) << 8) | (u32(d[at + 2]) << 16) | (u32(d[at + 3]) << 24)
+
+// The pixels of `v` at `r` on a surface of `w` by `h`, with the keyboard at `id`.
+private picture(v: &View, w: int, h: int, r: Rect, id: int) -> &plutovg.Surface
+    val surf = plutovg.surface(w, h).unwrap()
+    var c = pluto_canvas(plutovg.canvas(surf).unwrap(), some_face(), 15.0)
+
+    c.take_focus(id)
+    render(v, &c, r)
+    surf
+end picture
+
+// Each cell of the board in turn, against one with nothing round it: were a neighbour drawn over the ring,
+// or the edge of the surface to cut it, some pixel would differ.
+@test
+private a_ring_among_touching_cells_is_whole_and_touches_no_other()
+    val alone = picture(cell(1, nothing()), 60, 60, Rect(20, 20, 20, 20), 1)
+    val rest = picture(board(nothing()), 60, 40, Rect(0, 0, 60, 40), NOBODY)
+    val lit = 0xFF000000u32 | dark().ring()
+
+    assert(argb(alone, 30, 20) == lit && argb(alone, 30, 39) == lit, "along the top and the bottom")
+    assert(argb(alone, 20, 30) == lit && argb(alone, 39, 30) == lit, "and down both sides")
+    assert(argb(alone, 30, 19) == 0 && argb(alone, 19, 30) == 0, "with nothing outside")
+
+    for id in 1..6
+        val s = picture(board(nothing()), 60, 40, Rect(0, 0, 60, 40), id)
+        val left = (id - 1) % 3 * 20
+        val top = (id - 1) / 3 * 20
+
+        for y in 0..<40
+            for x in 0..<60
+                val own = x >= left && x < left + 20 && y >= top && y < top + 20
+                val want = if own then argb(alone, x - left + 20, y - top + 20) else argb(rest, x, y)
+
+                assert_eq(argb(s, x, y), want, s"cell ${id}, at ${x},${y}")
+end a_ring_among_touching_cells_is_whole_and_touches_no_other
+
+// ### One that goes
+
+@test
+private a_focused_cell_that_goes_leaves_its_place()
+    val n = signal(0)
+    val all = row([cell(1, counts(n)), cell(2, counts(n)), cell(3, counts(n))], 0)
+    val fewer = row([cell(1, counts(n)), cell(3, counts(n))], 0)
+    var c = recorder()
+
+    drawn(all, &c)
+    c.take_focus(2)
+    drawn(all, &c)
+    assert_eq(rings(&c), 1)
+    drawn(fewer, &c)
+    assert_eq(rings(&c), 0)
+    c.key(typed(" "))
+    c.key(press(Key.Enter))
+    drawn(fewer, &c)
+    assert_eq(n.read(), 0, "nobody is pressed")
+    c.focus_next()
+    assert_eq(c.focus(), 3, "the one after it")
+    c.take_focus(2)
+    drawn(all, &c)
+    drawn(fewer, &c)
+    c.focus_previous()
+    assert_eq(c.focus(), 1, "or the one before")
+end a_focused_cell_that_goes_leaves_its_place
+
+// It is there, and only its id has gone.
+@test
+private a_focused_cell_that_loses_its_id_is_not_pressed()
+    val n = signal(0)
+    var c = recorder()
+
+    drawn(cell(1, counts(n)), &c)
+    c.take_focus(1)
+    drawn(cell(1, counts(n)), &c)
+    c.key(typed(" "))
+    drawn(face().on_tap(counts(n)), &c)
+    assert_eq(n.read(), 0)
+    assert_eq(rings(&c), 0)
+end a_focused_cell_that_loses_its_id_is_not_pressed
+
+// ### In a scrolled panel
+
+private rows(off: &Signal[int], n: &Signal[int]) -> &View =
+    column([scroll(column(generate(10, i -> cell(int(i) + 1, () -> n.set(int(i) + 1))), 0), off, 50)], 0)
+
+@test
+private in_a_scrolled_panel_each_is_shown_whole_with_its_ring()
+    val off = signal(0)
+    val n = signal(0)
+    val v = rows(off, n)
+    val at = Rect(0, 0, 20, 200)
+    var c = recorder()
+
+    drawn(v, &c, at)
+
+    for want in 1..10
+        c.focus_next()
+        assert_eq(drawn(v, &c, at), want)
+
+        val y = (want - 1) * 20 - off.read()
+
+        assert(y >= 0 && y + 20 <= 50, s"row ${want} is shown whole, at ${y}")
+        assert(c.dump().contains(ring_in(Rect(0, y, 20, 20))), c.dump())
+        c.key(typed(" "))
+        drawn(v, &c, at)
+        assert_eq(n.read(), want)
+        c.key_up(Key.Typed(" "))
+
+    assert_eq(off.read(), 150, "the end of it")
+end in_a_scrolled_panel_each_is_shown_whole_with_its_ring
+
+@test
+private in_a_scrolled_panel_a_click_finds_the_row_it_shows()
+    val off = signal(70)
+    val n = signal(0)
+    val v = rows(off, n)
+    val at = Rect(0, 0, 20, 200)
+    var c = recorder()
+
+    drawn(v, &c, at)
+    c.point(10, 15, true)
+    assert_eq(drawn(v, &c, at), 5, "the fifth runs from 10 to 30")
+    c.release(10, 15)
+    drawn(v, &c, at)
+    assert_eq(n.read(), 5)
+    c.point(10, 55, true)
+    assert_eq(drawn(v, &c, at), NOBODY, "the seventh runs on past the panel, where it is not shown")
+end in_a_scrolled_panel_a_click_finds_the_row_it_shows
+
+// ### What an id changes
+
+// The recording of a view with `on_tap(f)` at rest, hovered, pressed and with keys arriving.
+private recorded(v: &View) -> string
+    val at = Rect(5, 7, 20, 20)
+    var c = recorder()
+    var out = ""
+
+    drawn(v, &c, at)
+    out = out + c.dump()
+    c.point(10, 10, false)
+    drawn(v, &c, at)
+    out = out + c.dump()
+    c.point(10, 10, true)
+    drawn(v, &c, at)
+    out = out + c.dump()
+    c.release(10, 10)
+    c.focus_next()
+    c.key(typed(" "))
+    assert_eq(drawn(v, &c, at), NOBODY)
+    out + c.dump()
+end recorded
+
+@test
+private with_no_id_the_recording_is_the_same_to_the_letter()
+    val look = reactive((i, t) -> spacer().background(if i.pressed() then 1 elif i.hovered() then 2 else 3, 4))
+    var c = recorder()
+
+    drawn(face().on_tap(nothing()), &c, Rect(5, 7, 20, 20))
+    assert_eq(c.dump(), s"hit 5,7 20x20\nfill 5,7 20x20 #${FACE}\n")
+    assert_eq(recorded(look.on_tap(nothing())), recorded(Tappable(look, nothing(), TAPPABLE, false)))
+end with_no_id_the_recording_is_the_same_to_the_letter
+
+@test
+private an_id_draws_nothing_and_moves_nothing_until_it_has_the_keyboard()
+    val plain = row([face().padding(3).on_tap(nothing()), text("b")], 4)
+    val named = row([face().padding(3).on_tap(nothing(), 1), text("b")], 4)
+    var a = recorder()
+    var b = recorder()
+
+    drawn(plain, &a)
+    drawn(named, &b)
+    assert_eq(a.dump(), b.dump())
+    assert(plain.measure(&a, Size(400, 400)) == named.measure(&b, Size(400, 400)))
+    b.take_focus(1)
+    assert(plain.measure(&a, Size(400, 400)) == named.measure(&b, Size(400, 400)), "nor with it")
+end an_id_draws_nothing_and_moves_nothing_until_it_has_the_keyboard
+
+@test
+private a_snapshot_says_it_is_focused()
+    val v = row([cell(1, nothing()).named("one"), cell(2, nothing()).named("two")], 0)
+    var c = recorder()
+
+    drawn(v, &c)
+    c.take_focus(2)
+    drawn(v, &c)
+
+    val s = snapshot(v, &c, PAGE)
+
+    assert_eq(s.find("one").unwrap().marks, "")
+    assert_eq(s.find("two").unwrap().marks, "focused")
+    assert_eq(s.find("two").unwrap().role, "tappable")
+end a_snapshot_says_it_is_focused
