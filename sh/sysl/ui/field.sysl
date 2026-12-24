@@ -99,6 +99,10 @@ impl View for Field
         if mine && e.text != was then self.text.set(e.text)
         if mine && e.sel != c.editing() then c.edit(e.sel)
 
+        // After `edit`, which forgets it, and before a handler, which may write another text or place the
+        // caret itself.
+        if mine then w.held = Some(e.text)
+
         // **After the text is written**, so a submit reads what was typed in the same frame as the
         // Enter -- a person who types the last digit and presses Enter quickly enough lands both in one.
         // Only when the keys were applied at all: a frame that was a drag or a tap ignored them.
@@ -191,14 +195,14 @@ private typing(c: *Canvas, w: &Writing, s: string, r: Rect, inner: Rect, multili
     // **A field given the keyboard by anything but a press has its text selected**, so that typing
     // replaces it, as Tab does everywhere; an area has the caret it was left with.
     if arrived
-        if multiline then c.edit(clamped(w.sel, s))
+        if multiline then c.edit(clamped(w.carried(w.sel, s), s))
         elif !hit
             w.left = 0
             c.edit(Selection(0, s.len))
 
         w.here = true
 
-    val sel = clamped(c.editing(), s)
+    val sel = clamped(if arrived then c.editing() else w.carried(c.editing(), s), s)
     var out = sel
 
     // **A press places the caret where it landed, a double takes the word there and a triple the line**,

@@ -813,7 +813,13 @@ a joined emoji, and Backspace takes either whole. A move goes past whatever is b
 
 **The canvas keeps what a field remembers**, its scroll, its caret and its edits, by the field's id
 (`writing.sysl`), so a field scrolled out of sight finds them again. The text is still the application's: a
-signal written from outside is a text with nothing to undo.
+signal written from outside is a text with nothing to undo, until it is again the one the edits led to.
+
+**The caret follows a text the program sets** in a field that has the keyboard: one at the end is at the end
+of the new text, one inside keeps its place or goes to the end of a text too short for it. All of the text
+selected is all of the new one, and a selection of less is dropped. An area without the keyboard finds its
+caret by the same rule when it is given it back. A program that wants the caret elsewhere sets the text and
+says so before the next frame: `c.edit(Selection(n, n))`.
 
 **A frame loop owes a field two things.** `c.board.share_clipboard(read, write)`, once, or what a field
 copies stays in the window; and `c.draw_on(vg)` when a resized window has a new surface, rather than a new

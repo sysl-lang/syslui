@@ -303,11 +303,14 @@ struct Keyboard
     end take
 
     // Where the focused view's caret is now. **Said by the program before the field has been painted, it
-    // stands**, in place of where a field given the keyboard would put it.
+    // stands**, in place of where a field given the keyboard would put it, or one whose text the program
+    // replaced.
     edit(*self, sel: Selection)
         self.sel = sel
         self.writing(self.focus) match
-            Some(w) -> w.here = true
+            Some(w) ->
+                w.here = true
+                w.held = None
             None -> ()
 
     // The focused view `id` asks to be told when it stops being the focused one. Called each frame it
