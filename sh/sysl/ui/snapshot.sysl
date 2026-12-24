@@ -269,12 +269,37 @@ snapshot(v: &View, c: *Canvas, at: Rect) -> Snapshot
         Some(k) ->
             val kept = k.last
 
-            render(v, &s, at)
+            paint_frame(v, &s, at)
             k.last = kept
-        None -> render(v, &s, at)
+        None -> paint_frame(v, &s, at)
 
     s.finished(at)
 end snapshot
+
+// Make the moves of the keyboard that waited to hear from the whole tree, `k` being the keyboard of `c`.
+//
+// **A snapshot's painting that keeps what is scrolled away**: it reaches every view, with its rectangle,
+// its list and its layer, while drawing nothing, hearing no pointer and pressing nothing.
+private[ui] roll_call(v: &View, c: *Canvas, k: *Keyboard, at: Rect)
+    var s = Survey(c, buf(), buf(), clips(), buf(), buf(), buf(), 0, transforms())
+
+    s.clips.push(at)
+    s.board.focus = c.focus()
+    s.board.stops.wide = true
+
+    c.covering() match
+        Some(over) ->
+            val kept = over.last
+
+            paint_frame(v, &s, at)
+            s.board.stops.finish(s.board.focus)
+            k.settle(&s.board, Some(over))
+            over.last = kept
+        None ->
+            paint_frame(v, &s, at)
+            s.board.stops.finish(s.board.focus)
+            k.settle(&s.board, None)
+end roll_call
 
 // What a run of text painted inside a node becomes.
 enum Words
@@ -387,6 +412,10 @@ struct Survey
     // lands**, so an entry's place is where the pointer has to go to reach it -- which is what a
     // script clicking an entry needs.
     xforms: Transforms
+
+    // Where the keyboard could go in this painting. **Its own and with no keys in it**, so taking a
+    // snapshot presses nothing and leaves what the frame said as it was.
+    board: Keyboard = keyboard()
 
     // Open an entry. Everything painted before the matching `close` is inside it.
     open(*self, role: string, r: Rect, words: Words = Words.Own, value: string = "", marks: string = "")
@@ -627,7 +656,10 @@ impl Canvas for Survey
 
     unclip(*self) = self.clips.pop()
 
-    override visible(*self, r: Rect) -> bool = self.clips.shows(self.xforms.now().rect(r))
+    // **What a list has scrolled away is there when the whole tree is asked** where the keyboard can go,
+    // and only inside a list: a pane shut to nothing holds nothing to move to.
+    override visible(*self, r: Rect) -> bool =
+        (self.board.stops.wide && self.board.stops.inside >= 0) || self.clips.shows(self.xforms.now().rect(r))
 
     // Kept here and not passed on, so a survey leaves the real canvas exactly as it found it; the two
     // pointer questions it forwards are mapped on the way instead.
@@ -678,6 +710,8 @@ impl Canvas for Survey
     override covering(*self) -> Option[*Covers] = self.inner.covering()
 
     override focus(*self) -> int = self.inner.focus()
+
+    override keying(*self) -> Option[*Keyboard] = Some(&self.board)
 
     override window_focused(*self) -> bool = self.inner.window_focused()
 

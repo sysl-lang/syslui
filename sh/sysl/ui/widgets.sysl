@@ -97,12 +97,24 @@ struct Switch
     // Made once, at build. See the note at the top of the file.
     flip: &Fn() -> unit
 
+    // Who it is to the keyboard, or `NOBODY` for a switch only the pointer reaches.
+    id: int = NOBODY
+
 impl View for Switch
     measure(&self, c: *Canvas, avail: Size) -> Size = Size(SWITCH_W, SWITCH_H)
 
     paint(&self, c: *Canvas, r: Rect)
+        take_if_clicked(c, self.id, r)
+
+        val mine = stop_here(c, self.id, r)
+
+        if mine then push_by_key(c, self.id, self.flip)
+
         c.survey() match
-            Some(n) -> n.leaf("switch", r, "", if self.on.read() then "checked" else "")
+            Some(n) ->
+                val on = if self.on.read() then "checked" else ""
+
+                n.leaf("switch", r, "", if mine then (if on.len > 0 then on + " focused" else "focused") else on)
             None -> ()
 
         // **The knob's position and the track's colour are one number**, so the two cannot disagree
@@ -121,14 +133,17 @@ impl View for Switch
         c.fill(Rect(b.x + pad + int(t * real(travel)), b.y + pad, d, d),
                darken(WHITE, int((1.0 - lit) * 8.0)), d / 2)
 
+        // Round the pill and not the whole of what it was given, which may be much wider.
+        if mine && c.focus() == self.id then ring(c, grown(b, RING_OUT), b.h / 2 + RING_OUT)
+
         // **The whole of what it was given answers to a tap, not just the pill.** A control given
         // more room than it draws in is still the thing at that place on the line.
         c.hit(r, self.flip)
     end paint
 
-// A switch bound to a boolean the application owns.
-switch(on: &Signal[bool], role: Role = Role.Primary) -> &View =
-    Switch(on, role, () -> on.set(!on.read()))
+// A switch bound to a boolean the application owns. An `id` lets the keyboard reach it, as a button's does.
+switch(on: &Signal[bool], role: Role = Role.Primary, id: int = NOBODY) -> &View =
+    Switch(on, role, () -> on.set(!on.read()), id)
 
 // ## The checkbox
 
@@ -177,10 +192,12 @@ impl View for Box
 // makes the label part of the control rather than text sitting beside one. That is the composition
 // `style.sysl` was written for, arriving somewhere other than a button: a state-dependent view
 // wrapping a container wrapping a state-dependent leaf, and no widget had to be told about another.
-checkbox(on: &Signal[bool], label: string, role: Role = Role.Primary) -> &View
+//
+// An `id` lets the keyboard reach it, as a button's does, with the ring round the whole row.
+checkbox(on: &Signal[bool], label: string, role: Role = Role.Primary, id: int = NOBODY) -> &View
     val flip: &Fn() -> unit = () -> on.set(!on.read())
 
-    Tappable(reactive((i, t) -> row([Box(on, role, i), text(label)], 8)), flip, "checkbox", false)
+    Tappable(reactive((i, t) -> row([Box(on, role, i), text(label)], 8)), flip, "checkbox", false, id)
 
 // ## The radio button
 
@@ -239,11 +256,19 @@ impl View for Dot
 // **A group is an `int` and its options are indices**, which is `tabs`'s choice made again and for
 // the same reason: an application has to name an option somewhere, and an index is the one name
 // every list of labels arrives with. A group over an enum is this call with `int(kind)`.
-radio(chosen: &Signal[int], at: int, label: string, role: Role = Role.Primary) -> &View
+//
+// An `id` lets the keyboard reach this one option, which Space and Enter then choose. **The arrows are a
+// group's and not an option's**, since an option on its own does not know what the others are.
+radio(chosen: &Signal[int], at: int, label: string, role: Role = Role.Primary, id: int = NOBODY) -> &View =
+    option_of(chosen, at, label, role, id, None)
+
+private option_of(chosen: &Signal[int], at: int, label: string, role: Role, id: int,
+                  group: Option[&Group]) -> &View
     val pick: &Fn() -> unit = () -> if chosen.read() != at then chosen.set(at)
 
-    Tappable(reactive((i, t) -> row([Dot(chosen, at, role, i), text(label)], 8)), pick, "radio", false)
-end radio
+    Tappable(reactive((i, t) -> row([Dot(chosen, at, role, i), text(label)], 8)), pick, "radio", false, id, false,
+             group)
+end option_of
 
 // A column of options over one signal, one of them chosen.
 //
@@ -252,9 +277,13 @@ end radio
 // its options share, so the group is a `column` of them and the invariant belongs to the signal
 // rather than to a container. A group that owned a view could not put one option in one half of a
 // form and the rest in the other; this one can, because `radio` is callable on its own.
+//
+// **One `id` for the group**, and the keyboard goes to whichever option is chosen: an arrow chooses the
+// next or the one before, wrapping round, and `focus_next` leaves the group in one step.
 radio_group(labels: []const string, chosen: &Signal[int], role: Role = Role.Primary,
-            spacing: int = 6) -> &View =
-    column(generate(labels.len, i -> radio(chosen, int(i), labels[i], role)), spacing)
+            spacing: int = 6, id: int = NOBODY) -> &View =
+    column(generate(labels.len, i -> option_of(chosen, int(i), labels[i], role, id,
+                                               Some(Group(chosen, int(i), int(labels.len))))), spacing)
 
 // ## The slider
 
@@ -347,6 +376,8 @@ impl[T: Eq + PartialOrd] View for Slider[T]
         val travel = r.w - KNOB
 
         if self.id != NOBODY && c.tapped(r) then c.take_focus(self.id)
+
+        stop_here(c, self.id, r)
 
         val mine = self.id != NOBODY && c.focus() == self.id
 

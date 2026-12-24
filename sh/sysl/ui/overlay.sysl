@@ -120,6 +120,9 @@ struct Covers
     // Does the pointer at this point belong to the layer being painted?
     clear(*self, x: int, y: int) -> bool = self.top_at(x, y) <= self.layer
 
+    // Is this point open to a view painted in `layer`? The keyboard goes where the pointer can.
+    open_to(*self, layer: int, x: int, y: int) -> bool = self.top_at(x, y) <= layer
+
     // Was this point covered, from above the layer being painted, when last frame's hit list was made?
     //
     // **Up or not**: a tap is decided against that list, so one on a catcher that closed the overlay
@@ -180,7 +183,22 @@ impl View for UpWhile
 // past anything an interface has ever needed, and stopping quietly is better than a frame that never
 // returns.
 render(v: &View, c: *Canvas, at: Rect)
+    // **Before anything of this frame is painted**, so a move of the keyboard that had to ask the whole
+    // tree is made in time for the frame's keys and is drawn in its picture.
+    c.keying() match
+        Some(k) -> if k.stops.wanted != 0 then roll_call(v, c, k, at)
+        None -> ()
+
+    paint_frame(v, c, at)
+end render
+
+// The frame itself, which is also how the whole tree is asked where the keyboard can go.
+private[ui] paint_frame(v: &View, c: *Canvas, at: Rect)
     val covering = c.covering()
+
+    c.keying() match
+        Some(k) -> k.begin(at)
+        None -> ()
 
     covering match
         Some(k) -> k.begin()
@@ -249,7 +267,7 @@ render(v: &View, c: *Canvas, at: Rect)
     // A test that paints by hand is deliberately outside this: it drives the keys itself, and a
     // recording is usually one paint long.
     c.keys_done()
-end render
+end paint_frame
 
 // How many times an overlay may raise another before this gives up on it.
 private const MAX_DEPTH: int = 8

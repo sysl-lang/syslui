@@ -140,6 +140,11 @@ struct PlutoCanvas
     // in `tick`**, so a field sees exactly the keys of the frame it is painting.
     key(*self, p: Press) = self.board.press(p)
 
+    // A key the window says came up. **A button held down by Space or Enter looks pressed until this is
+    // said**, and a repeat of the key is told from a second press by it; `Key.Typed(" ")` is Space. A
+    // frame loop that never says it gets a press for every repeat, and a pressed look one frame long.
+    key_up(*self, k: Key) = self.board.let_go(k)
+
     // Start a frame worth `dt` seconds, forgetting the animations nothing asked about during the
     // last one.
     //
@@ -159,7 +164,7 @@ struct PlutoCanvas
     // happened: zero while an animation is on its way, the time left before a tooltip appears, or `None`
     // for a picture that stands until there is input or a write. **What a frame loop may sleep for.** It
     // speaks for the toolkit's own clocks, not for a view that reads a clock of its own.
-    due(*self) -> Option[real] = due_of(&self.anim, &self.tips)
+    due(*self) -> Option[real] = due_of(&self.anim, &self.tips, &self.board)
 
     // The size and the style in force, with everything a run drawn in them needs.
     private now(*self) -> &Sizing
@@ -426,6 +431,12 @@ impl Canvas for PlutoCanvas
     override covering(*self) -> Option[*Covers] = Some(&self.covers)
 
     override tipping(*self) -> Option[*Tips] = Some(&self.tips)
+
+    override keying(*self) -> Option[*Keyboard] = Some(&self.board)
+
+    override focus_next(*self) = self.board.step(Some(&self.covers), 1)
+
+    override focus_previous(*self) = self.board.step(Some(&self.covers), -1)
 
     override tap_point(*self) -> (int, int) = self.back((self.board.tap_x, self.board.tap_y))
 

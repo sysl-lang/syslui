@@ -1,0 +1,461 @@
+module sh.sysl.ui
+
+import sysl.buf.{Buf, buf}
+
+// Moving the keyboard from one view to the next, and pressing a control with it.
+//
+// **A view that can have the keyboard says so while it paints**, by the id its caller gave it, so the
+// order a person moves in is the order the frame was drawn in and nobody keeps a list of controls. The
+// canvas holds what the last frame said, because the key that asks for the next one arrives between
+// two frames.
+//
+// **Nothing moves unless the program asks.** `Canvas.focus_next` and `Canvas.focus_previous` are the
+// whole of it: Tab means nothing to the toolkit, since a code editor types it and a terminal sends it.
+//
+// **What a list has scrolled out of sight is not drawn**, so the frame cannot name it. A list with more
+// above or below says that much, and a move that comes to such a place waits for the next `render`,
+// which first asks the whole tree, hidden rows included, and then moves. Tab therefore walks a form
+// longer than its window without skipping what is below the edge.
+
+// One place the keyboard can go: whose it is, where it landed, the overlay layer it was painted in, and
+// the scrolling list it is inside, `-1` for none. **An id of `NOBODY` is not a view but a list saying
+// it has more in this direction than it drew.**
+struct Stop
+    id: int
+    r: Rect
+    layer: int
+    within: int
+
+// A scrolling list as it was painted: what moves it and how far that may go, where it was then, its
+// window on the surface, how many surface points one of its own is, and the list around it.
+struct Listing
+    offset: &Signal[int]
+    was: int
+    r: Rect
+    span: int
+    scale: real
+    within: int
+
+// The places the keyboard can go, in the order they were drawn.
+struct Stops
+    // What the last frame finished drew, and what the one being painted has drawn so far.
+    last: Buf[Stop] = buf()
+    panes: Buf[Listing] = buf()
+    private next: Buf[Stop] = buf()
+    private next_panes: Buf[Listing] = buf()
+
+    // The list being painted, an index into `next_panes`, or -1.
+    inside: int = -1
+
+    // The window, which a view laid out past the edge is still counted as being in.
+    private window: Rect = Rect(0, 0, 0, 0)
+
+    // Who had the keyboard when it was last seen, and its neighbours then. **A focused view that goes
+    // leaves its place behind**, so the next move starts from there rather than from the top.
+    private seen: int = NOBODY
+    private before: int = NOBODY
+    private after: int = NOBODY
+
+    // Moves waiting for the next `render` to ask the whole tree, forwards less backwards.
+    wanted: int = 0
+
+    // Is this the asking, in which what is scrolled out of sight is painted too?
+    wide: bool = false
+
+    // Does the picture owe another frame, for a move made since this one began?
+    again: bool = false
+
+    begin(*self, window: Rect)
+        self.next = buf()
+        self.next_panes = buf()
+        self.inside = -1
+        self.window = window
+        self.again = false
+
+    finish(*self, focus: int)
+        self.last = self.next
+        self.panes = self.next_panes
+        self.next = buf()
+        self.next_panes = buf()
+        self.inside = -1
+        self.remember(focus)
+    end finish
+
+    // Keep the neighbours of the view that has the keyboard, while it is there to have any.
+    private remember(*self, focus: int)
+        val v = self.last.view()
+        val n = int(v.len)
+        val at = place_of(v, focus)
+
+        if at < 0 then return
+
+        val layer = v[usize(at)].layer
+
+        self.seen = focus
+        self.before = NOBODY
+        self.after = NOBODY
+
+        var i = at - 1
+
+        while i >= 0 && self.before == NOBODY
+            if v[usize(i)].layer == layer then self.before = v[usize(i)].id
+            i -= 1
+
+        i = at + 1
+
+        while i < n && self.after == NOBODY
+            if v[usize(i)].layer == layer then self.after = v[usize(i)].id
+            i += 1
+    end remember
+
+    // Remember the same neighbours as `o`, for the asking that answers for it.
+    seen_as(*self, o: *Stops)
+        self.seen = o.seen
+        self.before = o.before
+        self.after = o.after
+
+    // The view `id`, painted at `r` on the surface, can have the keyboard. **Answers whether it does**,
+    // which a view under a dialog does not, and of two views given one id only the first drawn does --
+    // so one key never presses two buttons.
+    add(*self, over: Option[*Covers], id: int, r: Rect, focus: int) -> bool
+        val s = Stop(id, r, layer_of(over), self.inside)
+        var mine = id == focus && reachable(over, s, self.next_panes.view(), self.window)
+
+        if mine
+            for e in self.next.view()
+                if e.id == id && reachable(over, e, self.next_panes.view(), self.window) then mine = false
+
+        self.next.push(s)
+        mine
+    end add
+
+    // A list starts painting what it holds, `r` being its window on the surface, `span` how far its
+    // content can travel and `scale` how large it is drawn.
+    enter(*self, over: Option[*Covers], offset: &Signal[int], r: Rect, span: int, scale: real)
+        val at = offset.read()
+
+        if span > 0 && at > 0 then self.gap(over, r)
+
+        self.next_panes.push(Listing(offset, at, r, span, scale, self.inside))
+        self.inside = int(self.next_panes.len()) - 1
+    end enter
+
+    // The list has painted what it holds.
+    leave(*self, over: Option[*Covers])
+        val p = self.next_panes.view()[usize(self.inside)]
+
+        self.inside = p.within
+
+        if p.span > 0 && p.was < p.span then self.gap(over, p.r)
+    end leave
+
+    // There is more here than was drawn. The asking draws all of it, and so leaves none of these.
+    private gap(*self, over: Option[*Covers], r: Rect)
+        if !self.wide then self.next.push(Stop(NOBODY, r, layer_of(over), self.inside))
+
+    // The view `dir` along from the one with the keyboard, 1 being forwards and -1 back, scrolled into
+    // sight. **Answers `focus` itself when there is nowhere to go, or when the answer is out of sight**
+    // and has to wait; `wanted` says which.
+    step(*self, over: Option[*Covers], focus: int, dir: int) -> int
+        if self.wanted != 0
+            self.wanted += dir
+
+            return focus
+
+        val v = self.order(over)
+        val n = int(v.len())
+        val found = place_of(v.view(), focus)
+
+        // **A focused view the frame did not draw may only be scrolled away**, so it is asked for before
+        // it is taken to be gone.
+        if found < 0 && focus != NOBODY && place_of(v.view(), NOBODY) >= 0
+            self.wanted = dir
+
+            return focus
+
+        if n == 0 then return focus
+
+        val from = if found >= 0 then found else self.left_at(v.view(), focus, dir)
+        val s = v.view()[usize((from + dir + n) % n)]
+
+        if s.id == NOBODY
+            self.wanted = dir
+
+            return focus
+
+        self.reveal(s)
+        s.id
+    end step
+
+    // Where to count from when the focused view is not among the ones there are: beside where it was,
+    // or off the end a move starts from.
+    private left_at(*self, v: []const Stop, focus: int, dir: int) -> int
+        val end = if dir > 0 then -1 else int(v.len)
+
+        if focus == NOBODY || focus != self.seen then return end
+
+        val before = if self.before == NOBODY then -1 else place_of(v, self.before)
+        val after = if self.after == NOBODY then -1 else place_of(v, self.after)
+
+        if dir > 0
+            if before >= 0 then before elif after >= 0 then after - 1 else end
+        else
+            if after >= 0 then after elif before >= 0 then before + 1 else end
+    end left_at
+
+    // The places that can be reached now, each id once. **What the pointer cannot reach the keyboard
+    // cannot either**, which is what keeps it inside a dialog.
+    private order(*self, over: Option[*Covers]) -> Buf[Stop]
+        var out: Buf[Stop] = buf()
+
+        for s in self.last.view()
+            val twice = s.id != NOBODY && place_of(out.view(), s.id) >= 0
+
+            if !twice && reachable(over, s, self.panes.view(), self.window) then out.push(s)
+
+        out
+    end order
+
+    // Move each list `s` is inside, innermost first, by the least that shows it. One taller than the
+    // window is shown from its top.
+    private reveal(*self, s: Stop)
+        var r = s.r
+        var i = s.within
+
+        while i >= 0
+            val p = self.panes.view()[usize(i)]
+            val at = p.offset.read()
+
+            // **Where it is now, not where it was painted**: two moves may come between two frames.
+            val y = r.y + int(real(p.was - at) * p.scale)
+            val by = if y < p.r.y || r.h >= p.r.h then y - p.r.y
+                     elif y + r.h > p.r.bottom() then y + r.h - p.r.bottom()
+                     else 0
+            val far = real(by) / p.scale
+            val aim = at + int(if far < 0.0 then far.floor() else far.ceil())
+            val want = if aim < 0 then 0 elif aim > p.span then p.span else aim
+
+            if want != at then p.offset.set(want)
+
+            r = meet(Rect(r.x, y - int(real(want - at) * p.scale), r.w, r.h), p.r)
+            i = p.within
+    end reveal
+end Stops
+
+private layer_of(over: Option[*Covers]) -> int = over match
+    Some(k) -> k.layer
+    None -> 0
+
+// Where `id` is among `v`, or -1.
+private place_of(v: []const Stop, id: int) -> int
+    for i in 0..<v.len
+        if v[i].id == id then return int(i)
+
+    -1
+end place_of
+
+// Can the pointer get to `s`, once the lists it is inside have shown it?
+//
+// **Its middle is asked about, brought inside every window around it**: a row below the edge of a list in
+// a dialog is the dialog's, and one below the edge of a page a dialog covers is covered.
+private reachable(over: Option[*Covers], s: Stop, panes: []const Listing, window: Rect) -> bool
+    val k = over match
+        Some(k) -> k
+        None -> return true
+    var x = s.r.x + s.r.w / 2
+    var y = s.r.y + s.r.h / 2
+    var i = s.within
+
+    while i >= 0
+        val p = panes[usize(i)]
+
+        x = held_in(x, p.r.x, p.r.w)
+        y = held_in(y, p.r.y, p.r.h)
+        i = p.within
+
+    k.open_to(s.layer, held_in(x, window.x, window.w), held_in(y, window.y, window.h))
+end reachable
+
+private held_in(v: int, lo: int, len: int) -> int =
+    if v < lo || len <= 0 then lo elif v >= lo + len then lo + len - 1 else v
+
+// The keys that press a control, Space and Enter, and which of them are down.
+//
+// **A held key presses once.** A window system repeats the key it is held on, which is right for typing
+// and wrong for a button, and a repeat is told by the key not having come up. That takes a frame loop
+// that says when it does, through `key_up`; one that never has gets a press for every repeat and a
+// pressed look that lasts a frame, which is all that can be known.
+struct Pushes
+    private space: bool = false
+    private enter: bool = false
+
+    // Has a key ever been reported coming up?
+    private ups: bool = false
+
+    // This frame's presses that were not repeats, `true` for Space.
+    private fresh: Buf[bool] = buf()
+
+    // Who had the keyboard when the frame began. **A key is for whoever had it then**, so the Enter that
+    // submits a field and moves the keyboard to a button does not press the button as well.
+    owner: int = NOBODY
+
+    // The view a key is holding down, and whether that key is Space.
+    private id: int = NOBODY
+    private by_space: bool = false
+
+    // Is the control being painted held down by a key? Its face asks, inside it.
+    sunk: bool = false
+
+    pressed(*self, p: Press)
+        if !pushes(p) then return
+
+        val space = p.key != Key.Enter
+        val held = if space then self.space else self.enter
+
+        if !held || !self.ups then self.fresh.push(space)
+        if space then self.space = true else self.enter = true
+    end pressed
+
+    released(*self, k: Key)
+        self.ups = true
+
+        if k == Key.Enter
+            self.enter = false
+            if !self.by_space then self.id = NOBODY
+        elif k == Key.Typed(" ")
+            self.space = false
+            if self.by_space then self.id = NOBODY
+    end released
+
+    // How many times this frame's keys press the view `id`, which has the keyboard.
+    taken(*self, id: int) -> int
+        val n = self.fresh.len()
+
+        if id != self.owner || n == 0 then return 0
+
+        self.id = id
+        self.by_space = self.fresh.view()[n - 1]
+        self.fresh = buf()
+        int(n)
+    end taken
+
+    holds(*self, id: int) -> bool = self.id == id
+
+    // The frame has ended, in a window that has the keyboard or not. Answers whether a held look ended
+    // with it, which owes another frame.
+    //
+    // **A window that loses the keyboard lets go of every key**, since it will not hear them come up.
+    finish(*self, active: bool) -> bool
+        val was = self.id != NOBODY
+
+        self.fresh = buf()
+        self.owner = NOBODY
+
+        if !active
+            self.space = false
+            self.enter = false
+
+        if !active || !self.ups then self.id = NOBODY
+
+        was && self.id == NOBODY
+    end finish
+end Pushes
+
+// Is this Space or Enter, by itself or with Shift? A chord is a shortcut and presses nothing.
+private[ui] pushes(p: Press) -> bool =
+    !p.ctrl && !p.alt && !p.cmd && (p.key == Key.Enter || p.key == Key.Typed(" "))
+
+// The way one press of an arrow moves along a group, or 0 for any other key.
+private[ui] arrow(p: Press) -> int =
+    if p.ctrl || p.alt || p.cmd then 0
+    else p.key match
+        Key.Left | Key.Up -> -1
+        Key.Right | Key.Down -> 1
+        _ -> 0
+
+// A view that can have the keyboard is painting at `r`: does it have it? Of the views under a dialog
+// none does, nor does one with no id.
+private[ui] stop_here(c: *Canvas, id: int, r: Rect) -> bool
+    if id == NOBODY || !c.visible(r) then return false
+
+    c.keying() match
+        Some(k) -> k.stops.add(c.covering(), id, c.transform().rect(r), c.focus())
+        None -> false
+end stop_here
+
+// Give a control that is pressed rather than typed into the keyboard when it is clicked.
+//
+// **The click takes it because the press has already taken it from whoever had it.** Every press blurs,
+// so the choice is not between the button and the field but between the button and nobody, and nobody
+// would send the next Tab back to the top of the window. A program that wants its toolbar out of this
+// gives the buttons no id.
+//
+// **Only a press that could be seen to land on it**: a row half out of its list has a rectangle that
+// goes on past the edge, over something else.
+private[ui] take_if_clicked(c: *Canvas, id: int, r: Rect)
+    if id == NOBODY || !c.tapped(r) then return
+
+    val (x, y) = c.tap_point()
+
+    if c.visible(Rect(x, y, 1, 1)) then c.take_focus(id)
+end take_if_clicked
+
+// Press the focused control `id` as often as this frame's keys do, stopping if that moves the keyboard.
+private[ui] push_by_key(c: *Canvas, id: int, action: &Fn() -> unit)
+    val n = c.keying() match
+        Some(k) -> k.pushed(id)
+        None -> 0
+
+    for i in 0..<n
+        if c.focus() == id then action()
+end push_by_key
+
+// How far this frame's arrows move the focused group `id`.
+private[ui] arrows_here(c: *Canvas, id: int) -> int = c.keying() match
+    Some(k) -> k.arrows(id)
+    None -> 0
+
+// Paint a focused control's face, looking pressed for as long as a key holds it down.
+private[ui] paint_held(c: *Canvas, id: int, face: &View, r: Rect)
+    c.keying() match
+        Some(k) ->
+            k.pushes.sunk = k.pushes.holds(id)
+            face.paint(c, r)
+            k.pushes.sunk = false
+        None -> face.paint(c, r)
+
+// Is the control being painted held down by Space or Enter? What `pressed` is for the pointer.
+private[ui] held_by_key(c: *Canvas) -> bool = c.keying() match
+    Some(k) -> k.pushes.sunk
+    None -> false
+
+// A set of options over one signal, as one of them, the `at`th of `count`, sees it.
+//
+// **The group is one place to the keyboard, and its chosen option is where that is**: a form's Tab goes
+// past five options in one step, and the arrows choose among them. With none chosen the first stands
+// for the group.
+struct Group
+    chosen: &Signal[int]
+    at: int
+    count: int
+
+    stands(&self) -> bool
+        val now = self.chosen.read()
+
+        now == self.at || (self.at == 0 && (now < 0 || now >= self.count))
+    end stands
+
+    // Choose the option `by` along, wrapping round.
+    move(&self, by: int)
+        val to = ((self.at + by) % self.count + self.count) % self.count
+
+        if by != 0 && to != self.chosen.read() then self.chosen.set(to)
+end Group
+
+// The ring that says a control has the keyboard: the field's border, two points of the primary colour.
+private[ui] ring(c: *Canvas, r: Rect, radius: int) = c.stroke(r, c.theme().primary, 2, radius)
+
+// How far outside a control with no edge of its own the ring is drawn, which leaves a point between.
+private[ui] const RING_OUT: int = 3
+
+private[ui] grown(r: Rect, n: int) -> Rect = Rect(r.x - n, r.y - n, r.w + 2 * n, r.h + 2 * n)

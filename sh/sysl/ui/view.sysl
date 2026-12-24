@@ -547,22 +547,63 @@ struct Tappable
     // Whether a snapshot reports it as the chosen one of a set, which only a tab is.
     selected: bool
 
+    // Who it is to the keyboard, or `NOBODY` for something only the pointer reaches. **Opt-in, as a
+    // slider's is**: with no id it takes no keys, is passed over by `focus_next` and draws nothing more.
+    id: int = NOBODY
+
+    // Does its face have an edge, which the ring then takes the place of? A button's does, and a label
+    // with a mark beside it has none, so its ring goes round the outside.
+    framed: bool = false
+
+    // The group it is an option of, whose chosen one alone answers to `id`.
+    group: Option[&Group] = None
+
 impl View for Tappable
     measure(&self, c: *Canvas, avail: Size) -> Size = self.child.measure(c, avail)
 
     paint(&self, c: *Canvas, r: Rect)
+        val id = self.group match
+            Some(g) -> if g.stands() then self.id else NOBODY
+            None -> self.id
+
+        // Any option of a group takes the keyboard for the group, chosen or not.
+        take_if_clicked(c, self.id, r)
+
+        val mine = stop_here(c, id, r)
+
+        // **The keys act before anything is drawn**, so the frame shows what they did.
+        if mine
+            push_by_key(c, id, self.action)
+
+            self.group match
+                Some(g) -> g.move(arrows_here(c, id))
+                None -> ()
+
         // **The region is registered before the child paints, because the hit list is last-wins**: a
         // tappable inside this one registers after it and so is the one the eye says was clicked.
         c.survey() match
             Some(s) ->
                 s.open(self.role, r, Words.Label, "", if self.selected then "selected" else "")
+                if mine then s.mark("focused")
                 s.tap_region(r)
                 c.hit(r, self.action)
                 self.child.paint(c, r)
                 s.close()
             None ->
                 c.hit(r, self.action)
-                self.child.paint(c, r)
+
+                if mine then paint_held(c, id, self.child, r) else self.child.paint(c, r)
+
+        if mine && c.focus() == id
+            val look = c.theme()
+
+            if self.framed
+                // **A line of the ground inside it**, without which the ring would be lost on a button
+                // filled with the same colour.
+                c.stroke(grown(r, -2), look.ground, 1, if look.radius > 2 then look.radius - 2 else 0)
+                ring(c, r, look.radius)
+            else ring(c, grown(r, RING_OUT), look.radius)
+    end paint
 
 // The constructors, and the reason they are not the struct names.
 //

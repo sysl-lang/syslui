@@ -99,7 +99,7 @@ impl View for Reactive
     // time.
     paint(&self, c: *Canvas, r: Rect)
         val hover = c.phase(r, HOVER_SLOT, if c.hovered(r) then 1.0 else 0.0, HOVER_RATE)
-        val press = c.phase(r, PRESS_SLOT, if c.pressed(r) then 1.0 else 0.0, PRESS_RATE)
+        val press = c.phase(r, PRESS_SLOT, if c.pressed(r) || held_by_key(c) then 1.0 else 0.0, PRESS_RATE)
 
         (self.body)(Interaction(hover, press), c.theme()).paint(c, r)
 
@@ -137,9 +137,13 @@ reactive(body: &Fn(Interaction, Theme) -> &View) -> &View = Reactive(body)
 // colour mixed toward the panel, and is reported in a snapshot as `button` with the `disabled` mark.
 // The flag is read when the tree is built, so a tree rebuilt with a different value takes effect on
 // the next frame.
+//
+// **An `id` lets the keyboard reach it**: Space and Enter press it while it has the keyboard, which a
+// click, `take_focus` and `focus_next` give it, and a ring says that it has. It shares its numbers with
+// the fields of the window. Without one, or while disabled, no key ever presses it.
 button(label: string, on_tap: &Fn() -> unit, role: Role = Role.Primary,
-       variant: Variant = Variant.Filled, enabled: bool = true) -> &View =
-    button_with(text(label), on_tap, role, variant, enabled)
+       variant: Variant = Variant.Filled, enabled: bool = true, id: int = NOBODY) -> &View =
+    button_with(text(label), on_tap, role, variant, enabled, id = id)
 
 // A button whose face holds any view where `button` holds its caption: an `icon`, an icon beside a
 // label, a thumbnail over a name.
@@ -161,12 +165,13 @@ button(label: string, on_tap: &Fn() -> unit, role: Role = Role.Primary,
 // 16-point icon is a button a little larger than square, which is what a toolbar wants. A different
 // size is the icon's own `size`.
 button_with(content: &View, on_tap: &Fn() -> unit, role: Role = Role.Primary,
-            variant: Variant = Variant.Filled, enabled: bool = true, label: string = "") -> &View =
+            variant: Variant = Variant.Filled, enabled: bool = true, label: string = "",
+            id: int = NOBODY) -> &View =
     val named: &View = if label.len > 0 then Labelled(content, label) else content
 
     if enabled then
         Tappable(reactive((i, t) -> button_face(t, named, i, t.color(role), variant, t.label_lift)), on_tap, "button",
-                 false)
+                 false, id, true)
     else DisabledButton(named, role, variant)
 end button_with
 

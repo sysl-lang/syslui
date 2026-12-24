@@ -76,6 +76,8 @@ impl View for Field
         // a field that could be focused with a mouse and not with a thumb.
         if c.tapped(r) then c.take_focus(self.id)
 
+        stop_here(c, self.id, r)
+
         val mine = c.focus() == self.id
 
         if mine then c.watch_focus(self.id, self.on_blur)

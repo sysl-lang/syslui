@@ -340,6 +340,18 @@ trait Canvas
     // Take it. A view calls this while painting, on the frame a press lands inside it.
     take_focus(*self, id: int) = ()
 
+    // Give the keyboard to the next view that can have it, or to the one before: the views with an id
+    // the last frame drew, in the order it drew them, wrapping round at each end, and with nobody having
+    // it the first or the last. **This is what a program makes Tab and Shift+Tab do**, if it wants them
+    // to; the toolkit reads neither.
+    //
+    // The view is scrolled into sight. What a dialog covers is passed over, as the pointer cannot reach
+    // it either. **When the next view may be one a list has scrolled away**, the move is made at the
+    // start of the next `render`, and until then `focus` answers who had it.
+    focus_next(*self) = ()
+
+    focus_previous(*self) = ()
+
     // The view `id`, which has the keyboard, asks to have `f` called once when it stops having it --
     // whatever the cause, and whether or not it is painted in the frame that happens. A view calls
     // this each frame it paints focused. The default is a canvas with no keyboard, which never moves it.
@@ -620,6 +632,10 @@ trait Canvas
     // Where the tooltips' clock and the pointer's resting place are kept. `None`, the default, is a
     // canvas with no pointer and no clock, on which no tip ever shows.
     tipping(*self) -> Option[*Tips] = None
+
+    // Who has the keyboard and where it can go next, for `render`, a scrolling list and a control given
+    // an id, when this canvas has a keyboard. The default is a canvas where a control takes no keys.
+    keying(*self) -> Option[*Keyboard] = None
 end Canvas
 
 // A backend that draws nothing and remembers everything.
@@ -761,6 +777,9 @@ struct Recorder
     // wanting the frame-loop behaviour paints through `render`, which ends the frame's keys itself.
     key(*self, p: Press) = self.board.press(p)
 
+    // Say that a key came up, as `PlutoCanvas.key_up` has it.
+    key_up(*self, k: Key) = self.board.let_go(k)
+
     // Advance the clock by `dt` seconds. Until this is called nothing moves, so a recording made
     // without it shows the settled appearance. `rested` is as `PlutoCanvas.tick` has it.
     tick(*self, dt: real, rested: real = 0.0)
@@ -768,7 +787,7 @@ struct Recorder
         self.tips.tick(dt + rested)
 
     // When the picture will next change by itself, as `PlutoCanvas.due` answers it.
-    due(*self) -> Option[real] = due_of(&self.anim, &self.tips)
+    due(*self) -> Option[real] = due_of(&self.anim, &self.tips, &self.board)
 
     // What was drawn, oldest first, one operation per line.
     dump(self) -> string
@@ -1029,6 +1048,12 @@ impl Canvas for Recorder
     override covering(*self) -> Option[*Covers] = Some(&self.covers)
 
     override tipping(*self) -> Option[*Tips] = Some(&self.tips)
+
+    override keying(*self) -> Option[*Keyboard] = Some(&self.board)
+
+    override focus_next(*self) = self.board.step(Some(&self.covers), 1)
+
+    override focus_previous(*self) = self.board.step(Some(&self.covers), -1)
 
     override tap_point(*self) -> (int, int) = self.back((self.board.tap_x, self.board.tap_y))
 

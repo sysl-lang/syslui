@@ -191,6 +191,10 @@ struct Keyboard
     // still being typed in when the press was inside it**, so taking it back is not an arrival.
     left: int = NOBODY
 
+    // Where the keyboard can go next, and the keys that press what has it. See `stops.sysl`.
+    stops: Stops = Stops()
+    pushes: Pushes = Pushes()
+
     // What each field remembers, by its id.
     private written: Buf[&Writing] = buf()
 
@@ -244,7 +248,72 @@ struct Keyboard
     metas(*self) -> bool = self.meta != NOBODY && self.meta == self.focus
 
     // The window reported a key.
-    press(*self, p: Press) = self.presses.push(p)
+    press(*self, p: Press)
+        self.presses.push(p)
+        self.pushes.pressed(p)
+
+    // The window reported a key coming up. Only a control that is pressed by one asks.
+    let_go(*self, k: Key) = self.pushes.released(k)
+
+    // A frame begins, in a window that is `window`.
+    begin(*self, window: Rect)
+        self.stops.begin(window)
+        self.pushes.owner = self.focus
+
+    // Move the keyboard to the next view drawn, 1 forwards and -1 back. See `Stops.step`.
+    step(*self, over: Option[*Covers], dir: int)
+        val to = self.stops.step(over, self.focus, dir)
+
+        if to != self.focus || self.stops.wanted != 0 then self.stops.again = true
+        if to != self.focus then self.take(to)
+    end step
+
+    // Make the moves that waited, over `all`, which has heard from the whole tree.
+    settle(*self, all: *Keyboard, over: Option[*Covers])
+        val n = self.stops.wanted
+        val dir = if n < 0 then -1 else 1
+
+        self.stops.wanted = 0
+        all.stops.seen_as(&self.stops)
+
+        for i in 0..<n * dir
+            all.focus = all.stops.step(over, all.focus, dir)
+
+        if all.focus != self.focus then self.take(all.focus)
+    end settle
+
+    // How often this frame's keys press the focused control `id`. **They are its keys and nobody
+    // else's after it**: what it does may give a field the keyboard, and the Space that did it is not
+    // to be typed there.
+    pushed(*self, id: int) -> int
+        val n = self.pushes.taken(id)
+
+        if n > 0 then self.drop(p -> pushes(p))
+
+        n
+    end pushed
+
+    // How far this frame's arrows move the focused group `id`, which are its own in the same way.
+    arrows(*self, id: int) -> int
+        if id != self.pushes.owner then return 0
+
+        var by = 0
+
+        for p in self.presses.view()
+            by += arrow(p)
+
+        self.drop(p -> arrow(p) != 0)
+        by
+    end arrows
+
+    private drop(*self, gone: &Fn(Press) -> bool)
+        var kept: Buf[Press] = buf()
+
+        for p in self.presses.view()
+            if !gone(p) then kept.push(p)
+
+        self.presses = kept
+    end drop
 
     // What this frame's keys are, for whoever has the focus.
     keys(*self) -> []const Press = self.presses.view()
@@ -256,6 +325,8 @@ struct Keyboard
         self.fresh = false
         self.meta = self.asked_meta
         self.asked_meta = NOBODY
+        self.stops.finish(self.focus)
+        if self.pushes.finish(self.active) then self.stops.again = true
         self.told()
 
     // Told once a frame, through the canvas's `point`. **The transition into down is the blur**, not
@@ -297,9 +368,11 @@ struct Keyboard
 
             if !self.fresh || self.left != id
                 self.sel = nothing_selected()
-                self.writing(id) match
-                    Some(w) -> w.here = false
-                    None -> ()
+
+                // **Asked of what is kept, never made here**: a button remembers no text, and sixty-four
+                // of them would push out what the fields can undo.
+                for w in self.written.view()
+                    if w.id == id then w.here = false
     end take
 
     // Where the focused view's caret is now. **Said by the program before the field has been painted, it
