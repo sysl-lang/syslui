@@ -448,9 +448,37 @@ private a_blur_that_takes_the_keyboard_back()
     // A press in the other field, at its fifth letter, which is no place in this one.
     c.point(6 + 8 * 5, 28 + 14, true)
     frame_of(&*c, v, BOTH_BOX, [typed("x")])
-    assert(c.focus() == 1 && c.editing() != Selection(5, 5))
+    assert(c.focus() == 1 && c.editing() == Selection(2, 2), "with its caret where it was")
     assert(a.read() == "abcdef" && b.read() == "one two")
+
+    c.point(6 + 8 * 5, 28 + 14, false)
+    frame_of(&*c, v, BOTH_BOX, [typed("x")])
+    assert(a.read() == "abxcdef" && b.read() == "one two")
 end a_blur_that_takes_the_keyboard_back
+
+@test
+private a_blur_that_takes_the_keyboard_back_keeps_what_was_selected()
+    val a = signal("abcdef")
+    val b = signal("one two")
+    val c: &Recorder = recorder()
+    val v = column([text_field(b, 2), text_field(a, 1, on_blur = () -> c.take_focus(1))], 0)
+
+    // The field that keeps the keyboard is painted after the one pressed, and twice over.
+    c.take_focus(1)
+    c.edit(Selection(1, 4))
+    frame_of(&*c, v, BOTH_BOX, [])
+
+    for _ in 0..<2
+        c.point(6 + 8 * 5, 14, true)
+        frame_of(&*c, v, BOTH_BOX, [])
+        assert(c.focus() == 1 && c.editing() == Selection(1, 4))
+        c.point(6 + 8 * 5, 14, false)
+        frame_of(&*c, v, BOTH_BOX, [])
+        assert(c.focus() == 1 && c.editing() == Selection(1, 4))
+
+    frame_of(&*c, v, BOTH_BOX, [typed("x")])
+    assert(a.read() == "axef" && b.read() == "one two")
+end a_blur_that_takes_the_keyboard_back_keeps_what_was_selected
 
 @test
 private an_enter_that_removes_its_own_field()
