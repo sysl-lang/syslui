@@ -1,0 +1,448 @@
+module sh.sysl.ui
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.Search
+import sh.sysl.plutovg
+
+// ## `drawing`: the box, the size, the clip, the notes, and the real backend
+//
+// Most tests draw `slope()`, one line in a box 100 by 50. Its recording says `of 100` after a square,
+// since `draw_path` takes a square box and the clip before it is what gives the drawing its height.
+
+private slope() -> Path
+    var p = path()
+
+    p.move_to(10, 40)
+    p.line_to(90, 10)
+    p
+
+private val SLOPE = "M10,40 L90,10"
+
+private ink() -> u32 = dark().ink
+
+private drawn(v: &View, r: Rect) -> string
+    var c = recorder()
+
+    v.paint(&c, r)
+    c.dump()
+end drawn
+
+private assert_drawn(v: &View, r: Rect, expected: string)
+    val got = drawn(v, r)
+
+    assert(got == expected, s"expected:\n${expected}got:\n${got}")
+
+private measured(v: &View, w: int, h: int) -> Size
+    var c = recorder()
+
+    v.measure(&c, Size(w, h))
+
+// ## Its size
+
+@test
+private a_drawing_is_as_many_points_as_its_box()
+    assert(measured(drawing([slope()], 100, 50), 400, 400) == Size(100, 50), "a unit is a point")
+    assert(measured(drawing([slope()], 100, 50), 20, 20) == Size(100, 50), "not shrunk")
+    assert(measured(drawing([], 100, 50), 400, 400) == Size(100, 50), "with nothing in it")
+    assert(measured(drawing([slope()], 100, 50, scale = 2.0), 400, 400) == Size(200, 100), "twice")
+    assert(measured(drawing([slope()], 100, 50, scale = 0.5), 400, 400) == Size(50, 25), "half")
+    assert(measured(drawing([slope()], 10.4, 5.6), 400, 400) == Size(10, 5), "whole points")
+end a_drawing_is_as_many_points_as_its_box
+
+@test
+private a_filling_drawing_is_as_wide_as_the_room_and_keeps_its_proportions()
+    val v = drawing([slope()], 100, 50, fill_width = true)
+
+    assert(measured(v, 300, 1000) == Size(300, 150), "larger")
+    assert(measured(v, 60, 1000) == Size(60, 30), "smaller")
+    assert(measured(v, 300, 0) == Size(300, 150), "the height offered does not matter")
+    assert(measured(v, 0, 100) == Size(0, 0) && measured(v, -10, 100) == Size(0, 0), "no room")
+    assert(measured(drawing([], 100, 50, scale = 3.0, fill_width = true), 300, 0) == Size(300, 150),
+           "the width decides, not the scale")
+end a_filling_drawing_is_as_wide_as_the_room_and_keeps_its_proportions
+
+@test
+private a_box_of_nothing_is_no_size_and_draws_nothing()
+    val none = [drawing([slope()], 0, 50), drawing([slope()], 100, 0), drawing([slope()], -100, 50),
+                drawing([slope()], 100, -50), drawing([slope()], 100, 50, scale = 0.0),
+                drawing([slope()], 100, 50, scale = -1.0), drawing([slope()], 0, 50, fill_width = true),
+                drawing([slope()], 100, 0, fill_width = true)]
+
+    for i in 0..<none.len
+        assert(measured(none[i], 400, 400) == Size(0, 0), s"the size of ${i}")
+        assert_drawn(none[i], Rect(0, 0, 400, 400), "")
+end a_box_of_nothing_is_no_size_and_draws_nothing
+
+// ## Where it is drawn
+
+@test
+private it_is_drawn_in_its_own_units_and_clipped_to_its_box()
+    assert_drawn(drawing([slope()], 100, 50), Rect(10, 20, 100, 50),
+                 s"clip 10,20 100x50\npath 10,20 100x100 of 100 stroke #${ink()} w1.5 ${SLOPE}\nunclip\n")
+    assert_drawn(drawing([slope()], 100, 50, scale = 2.0), Rect(0, 0, 200, 100),
+                 s"clip 0,0 200x100\npath 0,0 200x200 of 100 stroke #${ink()} w1.5 ${SLOPE}\nunclip\n")
+
+@test
+private given_more_room_it_is_in_the_middle()
+    assert_drawn(drawing([slope()], 100, 50), Rect(0, 0, 200, 150),
+                 s"clip 50,50 100x50\npath 50,50 100x100 of 100 stroke #${ink()} w1.5 ${SLOPE}\nunclip\n")
+
+// A `.frame` smaller than the drawing shows the middle of it, and nothing outside the frame.
+@test
+private given_less_room_it_is_cut_to_what_it_was_given()
+    assert_drawn(drawing([slope()], 100, 50).frame(60, 30), Rect(0, 0, 60, 30),
+                 s"clip 0,0 60x30\npath -20,-10 100x100 of 100 stroke #${ink()} w1.5 ${SLOPE}\nunclip\n")
+
+@test
+private a_filling_drawing_grows_to_its_rectangle()
+    val v = drawing([slope()], 100, 50, fill_width = true)
+
+    assert_drawn(v, Rect(0, 0, 300, 150),
+                 s"clip 0,0 300x150\npath 0,0 300x300 of 100 stroke #${ink()} w1.5 ${SLOPE}\nunclip\n")
+    assert_drawn(v, Rect(0, 0, 100, 90),
+                 s"clip 0,20 100x50\npath 0,20 100x100 of 100 stroke #${ink()} w1.5 ${SLOPE}\nunclip\n")
+
+// Too short for its width, a filling drawing is whole and centred across rather than cut.
+@test
+private a_filling_drawing_in_a_short_rectangle_is_whole()
+    assert_drawn(drawing([slope()], 100, 50, fill_width = true).frame(300, 40), Rect(0, 0, 300, 40),
+                 s"clip 110,0 80x40\npath 110,0 80x80 of 100 stroke #${ink()} w1.5 ${SLOPE}\nunclip\n")
+
+// 100 by 33 in a width of 50 is 16.5 tall: rounding the height does not cost any of the width.
+@test
+private a_rounded_height_keeps_the_whole_width()
+    for w in 1..<200
+        val v = drawing([slope()], 100, 33, fill_width = true)
+        val s = measured(v, w, 1000)
+        val got = drawn(v, Rect(0, 0, s.w, s.h))
+
+        assert(s.w == w && (s.h == 0 || got.contains(s"path 0,0 ${w}x${w} of 100")), s"at ${w}:\n${got}")
+end a_rounded_height_keeps_the_whole_width
+
+// ## In layout
+
+@test
+private it_takes_its_place_in_a_column_and_a_row()
+    val fixed = drawing([slope()], 100, 50)
+    val wide = drawing([slope()], 100, 50, fill_width = true)
+
+    assert(measured(column([fixed, text("ab")], 4), 300, 300) == Size(100, 70), "above a line of text")
+    assert(measured(row([fixed, fixed], 4), 300, 300) == Size(204, 50), "beside another")
+    assert(measured(column([wide, text("ab")], 4), 300, 300) == Size(300, 170), "a filling one")
+    assert(measured(wide.padding(10), 300, 300) == Size(300, 160), "inside padding")
+end it_takes_its_place_in_a_column_and_a_row
+
+@test
+private a_flexible_filling_drawing_takes_what_a_row_has_left()
+    val got = drawn(row([text("ab"), drawing([slope()], 100, 50, fill_width = true).flex()], 4),
+                    Rect(0, 0, 220, 100))
+
+    assert(got.contains("clip 20,0 200x100\npath 20,0 200x200 of 100"), got)
+
+@test
+private outside_the_clip_it_draws_nothing()
+    var c = recorder()
+
+    c.clip(Rect(0, 0, 40, 40))
+    drawing([slope()], 100, 50, notes = [note("a", 1, 1)]).paint(&c, Rect(50, 0, 100, 50))
+    c.unclip()
+    assert(c.dump() == "clip 0,0 40x40\nunclip\n", c.dump())
+
+@test
+private a_transform_moves_all_of_it()
+    var c = recorder()
+
+    c.push_transform(2.0, 5.0, 5.0)
+    drawing([slope()], 100, 50).paint(&c, Rect(0, 0, 100, 50))
+    c.pop_transform()
+    assert(c.dump().contains(s"path 5,5 200x200 of 100 stroke #${ink()} w1.5 ${SLOPE}"), c.dump())
+
+// ## What it is painted in
+
+@test
+private each_path_has_its_own_fill_stroke_and_width()
+    var area = slope()
+    var both = slope()
+    var hair = slope()
+    var none = slope()
+
+    area.fill(.Tone(.Accent))
+    area.no_stroke()
+    both.fill(.Solid(0xFF0000))
+    both.stroke(3.0, .Solid(0x00FF00))
+    hair.stroke(0.0)
+    none.no_stroke()
+
+    assert_drawn(drawing([area, both, hair, none], 100, 50), Rect(0, 0, 100, 50),
+                 "clip 0,0 100x50\n" +
+                 s"path 0,0 100x100 of 100 fill #${dark().accent} ${SLOPE}\n" +
+                 s"path 0,0 100x100 of 100 fill #${0xFF0000} stroke #${0x00FF00} w3 ${SLOPE}\n" +
+                 "unclip\n")
+end each_path_has_its_own_fill_stroke_and_width
+
+@test
+private the_ink_follows_the_theme_and_a_foreground()
+    val v = drawing([slope()], 100, 50)
+
+    assert(drawn(v.restyle(t -> light()), Rect(0, 0, 100, 50)).contains(s"stroke #${light().ink} w1.5"), "theme")
+    assert(drawn(v.foreground(0x123456), Rect(0, 0, 100, 50)).contains(s"stroke #${0x123456} w1.5"), "foreground")
+
+// ## Notes
+
+// In the recorder a letter is 8 by 16, so "ab" at (50, 25) has its corner at 50, 42 or 34 across and at
+// 25, 17 or 9 down.
+@test
+private a_note_is_held_by_the_part_of_it_asked_for()
+    val ways = [Align.Leading, Align.Centre, Align.Trailing]
+    val xs = [50, 42, 34]
+    val ys = [25, 17, 9]
+
+    for i in 0..<ways.len
+        for j in 0..<ways.len
+            val got = drawn(drawing([], 100, 50, notes = [note("ab", 50, 25, ways[i], ways[j])]),
+                            Rect(0, 0, 100, 50))
+
+            assert(got.contains(s"text ${xs[i]},${ys[j]} 16x16 'ab'"), got)
+end a_note_is_held_by_the_part_of_it_asked_for
+
+@test
+private a_note_moves_with_the_box_and_keeps_its_size()
+    val notes = [note("ab", 50, 25, .Centre, .Centre)]
+    val twice = drawn(drawing([], 100, 50, scale = 2.0, notes = notes), Rect(10, 10, 200, 100))
+    val filling = drawn(drawing([], 100, 50, fill_width = true, notes = notes), Rect(0, 0, 300, 150))
+
+    assert(twice.contains("text 102,52 16x16 'ab'"), twice)
+    assert(filling.contains("text 142,67 16x16 'ab'"), filling)
+end a_note_moves_with_the_box_and_keeps_its_size
+
+// A third of the way along a box is not on a whole point, and the note is not moved onto one.
+@test
+private a_note_lies_between_points()
+    val got = drawn(drawing([], 3, 1, fill_width = true, notes = [note("a", 1, 0)]), Rect(0, 0, 100, 33))
+
+    assert(got.contains("text 33.33,0 8x16 'a'"), got)
+
+@test
+private notes_are_over_the_paths_in_their_own_colour()
+    val v = drawing([slope()], 100, 50,
+                    notes = [note("a", 0, 0), note("b", 0, 20, color = .Solid(0xFF0000)),
+                             note("c", 0, 30, color = .Clear)])
+
+    assert_drawn(v, Rect(0, 0, 100, 50),
+                 s"clip 0,0 100x50\npath 0,0 100x100 of 100 stroke #${ink()} w1.5 ${SLOPE}\n" +
+                 s"ink #${ink()}\ntext 0,0 8x16 'a'\nunink\n" +
+                 s"ink #${0xFF0000}\ntext 0,20 8x16 'b'\nunink\nunclip\n")
+end notes_are_over_the_paths_in_their_own_colour
+
+@test
+private a_font_size_on_the_drawing_reaches_its_notes()
+    val got = drawn(drawing([], 100, 50, notes = [note("ab", 50, 50, .Centre, .Trailing)]).font_size(8.0),
+                    Rect(0, 0, 100, 50))
+
+    assert(got.contains("text 46,42 8x8 'ab' @8"), got)
+
+// ## The snapshot
+
+private snap(v: &View) -> string
+    var c = recorder()
+
+    render(v, &c, Rect(0, 0, 200, 100))
+    snapshot(v, &c, Rect(0, 0, 200, 100)).dump()
+
+@test
+private a_snapshot_has_the_drawing_its_label_and_its_notes()
+    val said = snap(drawing([slope()], 100, 50, notes = [note("Mon", 0, 0)], label = "Sales"))
+    val unsaid = snap(drawing([slope()], 100, 50))
+
+    assert(said == "@1 drawing \"Sales\" [50,25 100x50]\n  @2 text \"Mon\" [50,25 24x16]\n", said)
+    assert(unsaid == "@1 drawing [50,25 100x50]\n", unsaid)
+end a_snapshot_has_the_drawing_its_label_and_its_notes
+
+// ## A canvas with no paths
+
+@test
+private a_backend_without_paths_measures_the_same()
+    var b = blind()
+
+    drawing([slope()], 100, 50, notes = [note("a", 1, 1)]).paint(&b, Rect(0, 0, 100, 50))
+    assert(drawing([slope()], 100, 50).measure(&b, Size(0, 0)) == Size(100, 50), "measured")
+
+// ## The real backend
+
+private some_face() -> &plutovg.Font
+    val found = ["/System/Library/Fonts/Supplemental/Arial.ttf",
+                 "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]
+    var face: Option[&plutovg.Font] = None
+
+    for i in 0..<found.len
+        if face.is_none() then face = plutovg.font(found[i])
+
+    assert(face.is_some(), "a face to measure with")
+    face.unwrap()
+end some_face
+
+// One premultiplied ARGB pixel, which PlutoVG stores little end first.
+private argb(s: &plutovg.Surface, x: int, y: int) -> u32
+    val d = s.data()
+    val at = usize(y * s.stride() + x * 4)
+
+    u32(d[at]) | (u32(d[at + 1]) << 8) | (u32(d[at + 2]) << 16) | (u32(d[at + 3]) << 24)
+
+private picture(v: &View, w: int, h: int, r: Rect, k: int = 1) -> &plutovg.Surface
+    val surf = plutovg.surface(w * k, h * k).unwrap()
+    var c = pluto_canvas(plutovg.canvas(surf).unwrap(), some_face(), 15.0)
+
+    c.vg.scale(f32(k), f32(k))
+    v.paint(&c, r)
+    surf
+end picture
+
+private bar(x: real, y: real, w: real, h: real) -> Path
+    var p = path()
+
+    p.move_to(x, y)
+    p.line_to(x + w, y)
+    p.line_to(x + w, y + h)
+    p.line_to(x, y + h)
+    p.close()
+    p.fill(.Solid(0xFF0000))
+    p.no_stroke()
+    p
+end bar
+
+private val RED: u32 = 0xFFFF0000
+
+// A rectangle from (2, 4) to (6, 8) in a box 20 by 10 shown twice as large: both axes are scaled alike,
+// though the box is not square.
+@test
+private both_axes_have_one_scale()
+    for k in 1..<3
+        val s = picture(drawing([bar(2, 4, 4, 4)], 20, 10, scale = 2.0), 40, 20, Rect(0, 0, 40, 20), k)
+
+        assert(argb(s, 4 * k, 8 * k) == RED && argb(s, 12 * k - 1, 16 * k - 1) == RED, s"inside at ${k}")
+        assert(argb(s, 4 * k - 1, 8 * k) == 0 && argb(s, 4 * k, 8 * k - 1) == 0, s"not before at ${k}")
+        assert(argb(s, 12 * k, 8 * k) == 0 && argb(s, 4 * k, 16 * k) == 0, s"not after at ${k}")
+end both_axes_have_one_scale
+
+// Every pixel of the box is covered by a path far larger than it, and none outside.
+@test
+private nothing_is_drawn_outside_the_box()
+    val s = picture(drawing([bar(-50, -50, 200, 200)], 20, 10), 40, 40, Rect(8, 6, 20, 10))
+
+    for y in 0..<40
+        for x in 0..<40
+            val inside = x >= 8 && x < 28 && y >= 6 && y < 16
+
+            assert(argb(s, x, y) == (if inside then RED else 0), s"at ${x},${y}")
+end nothing_is_drawn_outside_the_box
+
+// A line 2 points wide is 2 points wide in a drawing shown four times as large.
+@test
+private a_stroke_keeps_its_width_when_the_box_is_scaled()
+    var line = path()
+
+    line.move_to(0, 5)
+    line.line_to(20, 5)
+    line.stroke(2.0, .Solid(0xFF0000))
+
+    val s = picture(drawing([line], 20, 10, fill_width = true), 80, 40, Rect(0, 0, 80, 40))
+
+    assert(argb(s, 40, 19) == RED && argb(s, 40, 20) == RED, "the line")
+    assert(argb(s, 40, 18) == 0 && argb(s, 40, 21) == 0, "and no more")
+end a_stroke_keeps_its_width_when_the_box_is_scaled
+
+// A square drawing is an icon of that size, pixel for pixel.
+@test
+private a_square_drawing_is_the_same_picture_as_an_icon()
+    var p = path()
+
+    p.move_to(4, 20)
+    p.cubic_to(4, 4, 20, 4, 20, 20)
+    p.fill(.Solid(0x336699))
+    p.stroke(2.0, .Solid(0xFF0000))
+
+    val a = picture(drawing([p], 24, 24, scale = 1.5), 36, 36, Rect(0, 0, 36, 36))
+    val b = picture(icon([p], 36, view = 24.0), 36, 36, Rect(0, 0, 36, 36))
+
+    for y in 0..<36
+        for x in 0..<36
+            assert(argb(a, x, y) == argb(b, x, y), s"at ${x},${y}")
+
+    assert(argb(a, 18, 20) == 0xFF336699u32, "and it is not empty")
+end a_square_drawing_is_the_same_picture_as_an_icon
+
+// ## A line chart with two axes, as the README has it
+
+private chart(days: []const string, sales: []const real, most: real) -> &View
+    val left = 40.0
+    val right = 310.0
+    val top = 10.0
+    val bottom = 160.0
+    var axes = path()
+    var grid = path()
+    var line = path()
+    var notes: Buf[Note] = buf()
+
+    axes.move_to(left, top)
+    axes.line_to(left, bottom)
+    axes.line_to(right, bottom)
+    axes.stroke(1.0)
+    grid.stroke(0.25)
+    line.stroke(2.0, .Tone(.Accent))
+
+    for i in 0..<5
+        val y = bottom - (bottom - top) * real(i) / 4.0
+
+        if i > 0
+            grid.move_to(left, y)
+            grid.line_to(right, y)
+
+        notes.push(note(s"${int(most * real(i) / 4.0)}", left - 6, y, .Trailing, .Centre))
+
+    for i in 0..<sales.len
+        val x = left + (right - left) * (real(i) + 0.5) / real(sales.len)
+        val y = bottom - (bottom - top) * sales[i] / most
+
+        if i == 0 then line.move_to(x, y) else line.line_to(x, y)
+
+        notes.push(note(days[i], x, bottom + 4, .Centre, .Leading))
+
+    drawing([grid, axes, line], 320, 180, fill_width = true, notes = notes.view(), label = "Sales")
+end chart
+
+private week() -> &View =
+    chart(["Mon", "Tue", "Wed", "Thu", "Fri"], [20.0, 50.0, 35.0, 80.0, 65.0], 100.0).font_size(11.0)
+
+@test
+private a_line_chart_has_its_axes_its_line_and_its_labels()
+    val s = picture(week(), 640, 360, Rect(0, 0, 640, 360))
+    val accent = 0xFF000000u32 | dark().accent
+
+    // The y axis is at 80, a point wide, so it covers half of the pixel either side.
+    assert(argb(s, 79, 200) != 0 && argb(s, 80, 200) != 0 && argb(s, 77, 200) == 0, "the y axis")
+    assert(argb(s, 300, 319) != 0 && argb(s, 300, 320) != 0 && argb(s, 300, 322) == 0, "the x axis")
+
+    // Wednesday's 35 is at (350, 215), and the line goes through it two points wide.
+    assert(argb(s, 350, 214) == accent, "the line")
+    assert(argb(s, 350, 200) == 0, "and nothing above it")
+
+    // Small letters are thinner than a pixel and so never the whole ink; nothing else is drawn there.
+    var under = false
+    var beside = false
+
+    for y in 328..<345
+        for x in 335..<365 do under = under || argb(s, x, y) != 0
+
+    for y in 160..<180
+        for x in 40..<68 do beside = beside || argb(s, x, y) != 0
+
+    assert(under, "Wed under its point")
+    assert(beside, "50 beside its line")
+end a_line_chart_has_its_axes_its_line_and_its_labels
+
+@test
+private a_chart_reads_as_text_in_a_snapshot()
+    val got = snap(week())
+
+    assert(got.contains("drawing \"Sales\"") && got.contains("text \"Thu\"") && got.contains("text \"75\""), got)

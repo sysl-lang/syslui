@@ -1027,6 +1027,70 @@ backend that is not plutovg reads the bytes and uploads them, exactly as `st7796
 picture is a rounded rectangle path. The radius is divided by the scale before it is asked for, or a
 picture squeezed into a rectangle of another shape would come out with elliptical corners.
 
+## Drawings: charts and figures
+
+`drawing(paths, width, height)` is a view to draw lines and shapes on. The paths are the ones `icon`
+takes, built with `path()`, and their coordinates are in a box `width` by `height` with y growing
+downward. A line chart with two axes:
+
+```
+chart(days: []const string, sales: []const real, most: real) -> &View
+    val left = 40.0
+    val right = 310.0
+    val top = 10.0
+    val bottom = 160.0
+    var axes = path()
+    var grid = path()
+    var line = path()
+    var notes: Buf[Note] = buf()
+
+    axes.move_to(left, top)
+    axes.line_to(left, bottom)
+    axes.line_to(right, bottom)
+    axes.stroke(1.0)
+    grid.stroke(0.25)
+    line.stroke(2.0, .Tone(.Accent))
+
+    for i in 0..<5
+        val y = bottom - (bottom - top) * real(i) / 4.0
+
+        if i > 0
+            grid.move_to(left, y)
+            grid.line_to(right, y)
+
+        notes.push(note(s"${int(most * real(i) / 4.0)}", left - 6, y, .Trailing, .Centre))
+
+    for i in 0..<sales.len
+        val x = left + (right - left) * (real(i) + 0.5) / real(sales.len)
+        val y = bottom - (bottom - top) * sales[i] / most
+
+        if i == 0 then line.move_to(x, y) else line.line_to(x, y)
+
+        notes.push(note(days[i], x, bottom + 4, .Centre, .Leading))
+
+    drawing([grid, axes, line], 320, 180, fill_width = true, notes = notes.view(), label = "Sales")
+end chart
+```
+
+**A unit is a point, unless told otherwise.** `scale` is how many points one unit takes, so a figure
+on a 640 by 480 grid is shown at half its size with `scale = 0.5`. With `fill_width = true` the drawing
+is as wide as the room it is given and as tall as keeps the box's proportions, and `scale` is not
+used; given a rectangle too short for that, it is smaller, whole and centred. Both axes always have
+one scale, so a circle stays round.
+
+**A `note` is text held at a point of the box.** `across` and `down` say which part of the text is on
+the point: a label under a tick is `.Centre, .Leading`, one left of a tick is `.Trailing, .Centre`.
+Notes are drawn over the paths. They are part of the drawing because a filling one knows where a tick
+is only while it is painted, so nothing beside it could put the label there.
+
+**Strokes and text keep their size when the box is scaled**: a chart in a wider window has more room
+rather than thicker lines. `.font_size` and `.foreground` on the drawing reach its notes, and paths
+and notes in `Paint.Ink`, the default, take the colour of the text around them.
+
+**Everything is cut at the edge of the box**, a line along the very edge losing its outer half, so
+leave a margin around what must be whole. A snapshot reports a `drawing` with its label, and each
+note inside it as text.
+
 ## Culling
 
 A container asks `c.visible(child_rect)` before it paints a child and skips it if the answer is no.
@@ -1349,6 +1413,8 @@ catches it is a `sysl build-c` of something that uses the toolkit, which is what
 - `sh/sysl/ui/atom.sysl` — application state a module declares, and values derived from it
 - `sh/sysl/ui/select.sysl` — selecting a run of text with the pointer
 - `sh/sysl/ui/image.sysl` — `Image`, the three fits, and the one drawing operation that is not a rectangle
+- `sh/sysl/ui/icon.sysl` — `path()`, how it is painted, and `icon`, one glyph made of them
+- `sh/sysl/ui/drawing.sysl` — `drawing` and `note`: paths and text in a box of any shape
 - `sh/sysl/ui/key.sysl` — `Key`, `Press`, and the focus the canvas keeps
 - `sh/sysl/ui/stops.sysl` — where the focus can go next, and the keys that press a control
 - `sh/sysl/ui/edit.sysl` — what a key does to a string and a caret, as a pure function
