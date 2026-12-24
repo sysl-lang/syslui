@@ -1023,7 +1023,11 @@ impl Canvas for Recorder
 
     override keys(*self) -> []const Press = self.board.keys()
 
-    override keys_spent(*self) = self.board.spend()
+    override keys_spent(*self)
+        if self.board.keys().len > 0 then self.tips.spent = true
+
+        self.board.spend()
+    end keys_spent
 
     override meta_keys(*self, id: int) = self.board.want_meta(id)
 

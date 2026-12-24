@@ -351,6 +351,171 @@ private a_handler_that_moves_the_keyboard_on_keeps_the_key()
     assert(a.read() == "1" && b.read() == "2", s"${a.read()} ${b.read()}")
 end a_handler_that_moves_the_keyboard_on_keeps_the_key
 
+// ## A key that moved the keyboard
+
+// A field, id 1, and an area, id 2, over `a` and `b`, the area painted after the field or before it.
+private field_and_area(field: &View, b: &Signal[string], area_first: bool) -> &View =
+    if area_first then column([text_area(b, 2), field], 0) else column([field, text_area(b, 2)], 0)
+
+private val BOTH_BOX: Rect = Rect(0, 0, 200, 120)
+
+@test
+private an_enter_that_moves_the_keyboard_is_no_newline_where_it_went()
+    for area_first in [false, true]
+        val a = signal("")
+        val b = signal("")
+        val c: &Recorder = recorder()
+        val v = field_and_area(text_field(a, 1, on_enter = () -> c.take_focus(2)), b, area_first)
+
+        c.take_focus(1)
+        frame_of(&*c, v, BOTH_BOX, [press(Key.Enter)])
+        assert(c.focus() == 2 && b.read() == "", "the keyboard went and the Enter did not")
+
+        frame_of(&*c, v, BOTH_BOX, [typed("x"), press(Key.Enter)])
+        assert_eq(b.read(), "x\n", "the next frame's keys are the area's")
+        assert_eq(a.read(), "")
+end an_enter_that_moves_the_keyboard_is_no_newline_where_it_went
+
+@test
+private text_in_the_frame_of_the_enter_stays_in_its_field()
+    for area_first in [false, true]
+        val a = signal("")
+        val b = signal("")
+        val c: &Recorder = recorder()
+        val v = field_and_area(text_field(a, 1, on_enter = () -> c.take_focus(2)), b, area_first)
+
+        c.take_focus(1)
+        frame_of(&*c, v, BOTH_BOX, [typed("n"), press(Key.Enter), typed("é")])
+        assert_eq(a.read(), "né")
+        assert_eq(b.read(), "")
+end text_in_the_frame_of_the_enter_stays_in_its_field
+
+@test
+private an_escape_that_moves_the_keyboard_is_not_the_next_fields()
+    val a = signal("")
+    val n = signal(0)
+    val c: &Recorder = recorder()
+    val v = column([text_field(a, 1, on_escape = () -> c.take_focus(2)),
+                    text_field(a, 2, on_escape = () -> n.set(n.read() + 1))], 0)
+
+    c.take_focus(1)
+    frame_of(&*c, v, BOTH_BOX, [press(Key.Escape)])
+    assert(c.focus() == 2 && n.read() == 0)
+    frame_of(&*c, v, BOTH_BOX, [press(Key.Escape)])
+    assert_eq(n.read(), 1)
+end an_escape_that_moves_the_keyboard_is_not_the_next_fields
+
+@test
+private an_enter_that_keeps_the_keyboard_spends_nothing()
+    val a = signal("")
+    val c: &Recorder = recorder()
+    val v = text_field(a, 1, on_enter = () -> a.set(""))
+
+    c.take_focus(1)
+    c.key(typed("x"))
+    c.key(press(Key.Enter))
+    v.paint(&*c, FIELD_BOX)
+    assert_eq(c.keys().len, 2)
+end an_enter_that_keeps_the_keyboard_spends_nothing
+
+@test
+private a_blur_that_sends_the_keyboard_on_sends_no_key()
+    val a = signal("")
+    val b = signal("")
+    val d = signal("later")
+    val c: &Recorder = recorder()
+    val v = column([text_field(a, 1, on_blur = () -> c.take_focus(3)), text_field(b, 2), text_field(d, 3)], 0)
+
+    c.take_focus(1)
+    frame_of(&*c, v, BOTH_BOX, [])
+    c.take_focus(2)
+    frame_of(&*c, v, BOTH_BOX, [typed("x")])
+    assert(c.focus() == 3 && a.read() == "" && b.read() == "" && d.read() == "later")
+    assert(c.editing() == Selection(0, 5), "and the last has its own caret, all of it selected")
+end a_blur_that_sends_the_keyboard_on_sends_no_key
+
+@test
+private a_blur_that_takes_the_keyboard_back()
+    val a = signal("abcdef")
+    val b = signal("one two")
+    val c: &Recorder = recorder()
+    val v = column([text_field(a, 1, on_blur = () -> c.take_focus(1)), text_field(b, 2)], 0)
+
+    c.take_focus(1)
+    c.edit(Selection(2, 2))
+    frame_of(&*c, v, BOTH_BOX, [])
+
+    // A press in the other field, at its fifth letter, which is no place in this one.
+    c.point(6 + 8 * 5, 28 + 14, true)
+    frame_of(&*c, v, BOTH_BOX, [typed("x")])
+    assert(c.focus() == 1 && c.editing() != Selection(5, 5))
+    assert(a.read() == "abcdef" && b.read() == "one two")
+end a_blur_that_takes_the_keyboard_back
+
+@test
+private an_enter_that_removes_its_own_field()
+    val a = signal("")
+    val b = signal("")
+    val tree = signal(text("nothing yet"))
+    val c: &Recorder = recorder()
+
+    tree.set(text_field(a, 1, on_enter = () ->
+        c.take_focus(2)
+        tree.set(text_area(b, 2))))
+    c.take_focus(1)
+
+    c.key(typed("x"))
+    c.key(press(Key.Enter))
+    tree.read().paint(&*c, AREA_BOX)
+    assert_eq(c.keys().len, 0)
+
+    // The area that took its place, painted in the frame of the Enter and in the next.
+    tree.read().paint(&*c, AREA_BOX)
+    c.keys_done()
+    assert(a.read() == "x" && b.read() == "")
+    c.key(typed("y"))
+    tree.read().paint(&*c, AREA_BOX)
+    c.keys_done()
+    assert_eq(b.read(), "y")
+end an_enter_that_removes_its_own_field
+
+@test
+private a_spent_key_still_puts_a_tooltip_away()
+    for moves in [false, true]
+        val c: &Recorder = recorder()
+        val field = text_field(signal(""), 1, on_enter = () -> if moves then c.take_focus(2))
+        val v = column([field, text("rest here").tooltip("Alpha")], 0)
+        val screen = Rect(0, 0, 400, 300)
+
+        c.take_focus(1)
+        c.point(20, 36)
+        c.tick(0.016)
+        render(v, &*c, screen)
+        c.tick(TIP_DELAY + 0.1)
+        c.ops = buf()
+        render(v, &*c, screen)
+        assert(c.dump().contains("'Alpha'"), "it is up")
+
+        c.key(press(Key.Enter))
+        c.tick(0.016)
+        c.ops = buf()
+        render(v, &*c, screen)
+        assert(!c.dump().contains("'Alpha'"), s"moves: $moves")
+end a_spent_key_still_puts_a_tooltip_away
+
+@test
+private a_slider_key_that_moves_the_keyboard_is_spent()
+    val n = signal(0)
+    val b = signal("ab")
+    val c: &Recorder = recorder()
+    val v = column([slider(n, 0, 10, 200, id = 1, on_change = i -> c.take_focus(2)), text_field(b, 2)], 0)
+
+    c.take_focus(1)
+    frame_of(&*c, v, BOTH_BOX, [press(Key.Right)])
+    assert(n.read() == 1 && c.focus() == 2)
+    assert(c.editing() == Selection(0, 2), "the arrow did not move the caret there")
+end a_slider_key_that_moves_the_keyboard_is_spent
+
 // ## The controls with a value
 
 @test

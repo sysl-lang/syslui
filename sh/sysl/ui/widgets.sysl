@@ -397,6 +397,9 @@ impl[T: Eq + PartialOrd] View for Slider[T]
                     Key.End -> self.put(self.snap(span))
                     _ -> ()
 
+            // As a field's: the key that moved the keyboard on is not the next view's too.
+            if c.focus() != self.id then c.keys_spent()
+
         val v = self.value.read()
         val clamped = if v < self.lo then self.lo elif v > self.hi then self.hi else v
 

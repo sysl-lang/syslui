@@ -79,9 +79,13 @@ impl View for Field
         // a field that could be focused with a mouse and not with a thumb.
         if c.tapped(r) then c.take_focus(self.id)
 
-        val mine = c.focus() == self.id
+        val given = c.focus() == self.id
 
-        if mine then c.watch_focus(self.id, self.on_blur)
+        // **This may tell the field that had the keyboard of its loss**, and its `on_blur` may send the
+        // keyboard elsewhere, or back. Then this field never had it: the caret and the keys are not its own.
+        if given then c.watch_focus(self.id, self.on_blur)
+
+        val mine = c.focus() == self.id
         val was = self.text.read()
         val inner = Rect(r.x + FIELD_PAD, r.y + FIELD_PAD, r.w - 2 * FIELD_PAD, r.h - 2 * FIELD_PAD)
 
@@ -106,11 +110,9 @@ impl View for Field
         // **What is drawn is what `on_change` left in the signal**, so a letter it refuses is never seen.
         // Before `on_enter`, so that a submit in the same frame finds the text as the handler left it.
         var shown = e
-        var gave = false
 
         if e.text != was
             (self.on_change)(e.text)
-            gave = c.focus() != self.id
             shown = left_by_handler(c, w, e, self.text.read())
 
         if mine || self.multiline
@@ -124,8 +126,9 @@ impl View for Field
         // Only when the keys were applied at all: a frame that was a drag or a tap ignored them.
         if keyed then answer(self, c.keys())
 
-        // A code typed one digit to a field: the digit that moved on is not the next field's as well.
-        if gave then c.keys_spent()
+        // **A key that moved the keyboard is spent**, whichever handler moved it: an Enter that goes on to an
+        // area is not a newline in it, nor the digit that filled one field of a code the next one's too.
+        if given && c.focus() != self.id then c.keys_spent()
 
         val noted = c.survey()
 
@@ -181,7 +184,8 @@ private answer(f: &Field, ps: []const Press)
 // **Enter calls `on_enter` and Escape calls `on_escape`**, after any text typed in the same frame has
 // been written -- the submit and the cancel of a form, or of a spreadsheet's cell. The field keeps the
 // keyboard either way: whether a submitted field stays focused, or a cancelled one puts its old text
-// back, is the application's to decide, and both are a line in the handler. Neither key changes the
+// back, is the application's to decide, and both are a line in the handler. One that gives another field
+// the keyboard does not give it the keys of that frame. Neither key changes the
 // text. Both do nothing by default, as they did before the two were here (since 0.1.16).
 //
 // **`on_blur` is called once each time the field stops being the focused one**: a press anywhere

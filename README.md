@@ -851,7 +851,8 @@ text_area(notes, id = 2, on_escape = () -> close())
 **Enter calls `on_enter` and Escape `on_escape`, after the frame's typing has been written**, so a
 handler reading the signal sees the digit typed in the same frame as the Enter. Neither key changes
 the text and the field keeps the keyboard: staying focused after a submit, or putting the old text
-back after a cancel, is the application's line to write. In an area Enter stays a newline, so it has
+back after a cancel, is the application's line to write. A handler that moves the keyboard to another
+field does not hand it the frame's keys, so an Enter that goes on to an area is not a newline there. In an area Enter stays a newline, so it has
 only `on_escape`. Both default to doing nothing, which is what the keys did before. A frame that was a
 press in the field ignores its keys, Enter among them, as it always ignored the letters.
 
