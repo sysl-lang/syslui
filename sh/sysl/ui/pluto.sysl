@@ -159,6 +159,7 @@ struct PlutoCanvas
     tick(*self, dt: real, rested: real = 0.0)
         self.anim.tick(dt)
         self.tips.tick(dt + rested)
+        self.hold.tick(dt, rested)
 
     // How many seconds after the frame just drawn the picture will change with nothing new having
     // happened: zero while an animation is on its way, the time left before a tooltip appears, or `None`
@@ -385,6 +386,21 @@ impl Canvas for PlutoCanvas
         val shown = self.clips.shows(Rect(self.px, self.py, 1, 1))
 
         if shown && self.covers.clear(self.px, self.py) then self.hold.turned(self.placed(r)) else (0, 0)
+
+    override wheel_left(*self, r: Rect) -> (int, int)
+        val shown = self.clips.shows(Rect(self.px, self.py, 1, 1))
+
+        if shown && self.covers.clear(self.px, self.py) then self.hold.left(self.placed(r)) else (0, 0)
+
+    override leave_wheel(*self, dx: int, dy: int) = self.hold.leave(dx, dy)
+
+    override unwheel(*self, dx: int, dy: int) = self.hold.unspin(dx, dy)
+
+    override keep_wheel(*self) = self.hold.kept = true
+
+    override spend_wheel(*self) = self.hold.spent = true
+
+    override hit_at(*self, r: Rect, f: &Fn(int, int) -> unit) = self.taps.add_at(r, self.xforms.now(), f)
 
     override held(*self, b: PointerButton) -> bool =
         if b == PointerButton.Primary then self.down else self.chord.held(b)

@@ -89,19 +89,33 @@ struct Scroll
     // instead hand the press to the list whenever a finger was fast enough to clear the slop before
     // the first frame, and a slider that a quick thumb turns into a scroll is the worse defect.
     private follow(&self, c: *Canvas, window: Rect, content: int)
-        val (_, dy) = c.drag(window, DRAG_GRAB, SIDEWAYS, SLOP)
-        val (_, wy) = c.wheel(window)
-        val moved = dy + wy
-
-        if moved == 0 then return
-
         val span = content - window.h
-        val off = self.offset.read() - moved
-        val want = if off < 0 then 0 elif off > span then span else off
+        val (_, dy) = c.drag(window, DRAG_GRAB, SIDEWAYS, SLOP)
+        val (lx, ly) = c.wheel_left(window)
+        val (wx, wy) = c.wheel(window)
+
+        // **Only a turn that moves nothing goes on to the view around**: the one that arrives at the end is
+        // this list's, and one a list inside left goes no further while this one could still move.
+        val onward = (if self.stuck(ly, span) then ly else 0) + (if self.stuck(wy, span) then wy else 0)
+
+        c.leave_wheel(lx + wx, onward)
+
+        if !self.stuck(wy, span) then c.keep_wheel()
+
+        val want = self.reach(dy + wy, span)
 
         // Guarded as the bar is: a list already at its end, pushed further, writes nothing.
-        if want != self.offset.read() then self.offset.set(want)
+        if dy + wy != 0 && want != self.offset.read() then self.offset.set(want)
     end follow
+
+    // Where moving the content by `d` takes the offset, stopping at both ends.
+    private reach(&self, d: int, span: int) -> int
+        val off = self.offset.read() - d
+
+        if off < 0 then 0 elif off > span then span else off
+    end reach
+
+    private stuck(&self, d: int, span: int) -> bool = d == 0 || self.reach(d, span) == self.offset.read()
 end Scroll
 
 private const BAR_W: int = 8

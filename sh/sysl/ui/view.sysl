@@ -314,6 +314,26 @@ trait View
     on_tap(&self, f: &Fn() -> unit, id: int = NOBODY) -> &View =
         Tappable(self, f, TAPPABLE, false, id, framed = true)
 
+    // `on_tap`, told where the press was, in points from this view's own corner, or `None` from the keyboard,
+    // which presses no place.
+    @answers(f)
+    on_tap_at(&self, f: &Fn(Option[(int, int)]) -> unit, id: int = NOBODY) -> &View =
+        Tappable(self, () -> f(None), TAPPABLE, false, id, framed = true,
+                 spot = Some((x, y) -> f(Some((x, y)))))
+
+    // Call `f` with how far the wheel moves the content, in the sense of `Canvas.wheel`, while the pointer is
+    // over this view and nothing inside it used the turn. `true` says it was used; `false` leaves it to
+    // whatever is around this view.
+    //
+    // **A list inside hears the wheel first, and leaves a turn only when it is at its end already**, so an
+    // `on_wheel` around a `scroll` is how a program goes on from the end of one. The glide that brought the
+    // list there is not such a turn, however long it goes on: the wheel has to rest first.
+    //
+    // **`once` is for a step, such as a page turned**: when `f` answers `true`, nothing hears the wheel again
+    // until it has rested, so one flick is one page. Without it `f` hears every turn, as a zoom needs.
+    @answers(f)
+    on_wheel(&self, f: &Fn(int, int) -> bool, once: bool = false) -> &View = Wheeled(self, f, once)
+
     // Give this view a stable name, which a `snapshot` reports and a lookup finds.
     //
     //     button("Box", add_box).named("palette.box")
@@ -573,6 +593,40 @@ struct Tappable
     // would be the same line a point thicker.
     lined: bool = false
 
+    // What a press by the pointer does instead of `action`, told where it was.
+    spot: Option[&Fn(int, int) -> unit] = None
+
+    private struck(self, c: *Canvas, r: Rect) = self.spot match
+        Some(f) -> c.hit_at(r, f)
+        None -> c.hit(r, self.action)
+
+// A view the wheel is told to. See `View.on_wheel`.
+struct Wheeled
+    child: &View
+    f: &Fn(int, int) -> bool
+    once: bool
+
+impl View for Wheeled
+    measure(&self, c: *Canvas, avail: Size) -> Size = self.child.measure(c, avail)
+
+    // After the child, so that whatever is inside has asked first.
+    paint(&self, c: *Canvas, r: Rect)
+        self.child.paint(c, r)
+
+        val (lx, ly) = c.wheel_left(r)
+        val (wx, wy) = c.wheel(r)
+
+        if lx + wx == 0 && ly + wy == 0 then return
+
+        if (self.f)(lx + wx, ly + wy)
+            if self.once then c.spend_wheel()
+
+            return
+
+        c.leave_wheel(lx, ly)
+        c.unwheel(wx, wy)
+    end paint
+
 impl View for Tappable
     measure(&self, c: *Canvas, avail: Size) -> Size = self.child.measure(c, avail)
 
@@ -601,11 +655,11 @@ impl View for Tappable
                 s.open(self.role, r, Words.Label, "", if self.selected then "selected" else "")
                 if mine then s.mark("focused")
                 s.tap_region(r)
-                c.hit(r, self.action)
+                self.struck(c, r)
                 self.child.paint(c, r)
                 s.close()
             None ->
-                c.hit(r, self.action)
+                self.struck(c, r)
 
                 if mine then paint_held(c, id, self.child, r) else self.child.paint(c, r)
 
