@@ -161,8 +161,209 @@ private clicking_away_and_coming_back()
     b.set("éééé")
     c.take_focus(2)
     g.paint(&c, LINES)
-    assert(c.editing() == at(2), "é is two bytes")
+    assert(c.editing() == at(8), "at the end, and still there")
+
+    c.edit(at(2))
+    g.paint(&c, LINES)
+    c.take_focus(1)
+    b.set("a€b")
+    c.take_focus(2)
+    g.paint(&c, LINES)
+    assert(c.editing() == at(1), "€ is three bytes")
 end clicking_away_and_coming_back
+
+// ## A text the program sets
+
+// What typing `x` makes of `now`, set under a field or an area that held `was` with `sel` selected.
+private x_after_set(was: string, sel: Selection, now: string, area: bool = false) -> string
+    val t = signal(was)
+    val v = if area then text_area(t, 1) else text_field(t, 1)
+    val r = if area then LINES else LINE
+    var c = recorder()
+
+    c.take_focus(1)
+    c.edit(sel)
+    v.paint(&c, r)
+    t.set(now)
+    v.paint(&c, r)
+    key(&c, v, r, typed("x"))
+    t.read()
+end x_after_set
+
+@test
+private a_caret_at_the_end_is_at_the_end_of_a_text_set()
+    for area in [false, true]
+        assert_eq(x_after_set("", at(0), "hello", area), "hellox", "an empty one")
+        assert_eq(x_after_set("ab", at(2), "hello", area), "hellox", "a longer text")
+        assert_eq(x_after_set("hello", at(5), "ab", area), "abx", "a shorter one")
+        assert_eq(x_after_set("hello", at(5), "", area), "x", "none")
+        assert_eq(x_after_set("né", at(3), "éééé", area), "ééééx", "past ASCII")
+
+    assert_eq(x_after_set("one", at(3), "one\ntwo", true), "one\ntwox", "onto another line")
+end a_caret_at_the_end_is_at_the_end_of_a_text_set
+
+@test
+private a_caret_inside_keeps_its_place_in_a_text_set()
+    for area in [false, true]
+        assert_eq(x_after_set("hello", at(2), "help me", area), "hexlp me")
+        assert_eq(x_after_set("hello", at(0), "help me", area), "xhelp me", "at the start")
+        assert_eq(x_after_set("hello", at(4), "né", area), "néx", "past the end")
+        assert_eq(x_after_set("hello", at(2), "a€b", area), "ax€b", "inside a character's bytes")
+        assert_eq(x_after_set("aeb", at(2), "ae\u{301}b", area), "axe\u{301}b", "between a letter and its accent")
+end a_caret_inside_keeps_its_place_in_a_text_set
+
+@test
+private a_selection_is_dropped_by_a_text_set_unless_it_was_all_of_it()
+    for area in [false, true]
+        assert_eq(x_after_set("hello", Selection(0, 5), "é and more", area), "x", "all of it")
+        assert_eq(x_after_set("hello", Selection(5, 0), "é and more", area), "x", "and leftward")
+        assert_eq(x_after_set("hello", Selection(1, 3), "help me", area), "helxp me")
+        assert_eq(x_after_set("hello", Selection(3, 1), "help me", area), "hxelp me", "the caret's end of it")
+        assert_eq(x_after_set("hello", Selection(1, 5), "help me", area), "help mex")
+
+    // The same text written again is no change.
+    assert_eq(x_after_set("hello", Selection(1, 3), "hello"), "hxlo")
+end a_selection_is_dropped_by_a_text_set_unless_it_was_all_of_it
+
+@test
+private a_key_in_the_frame_of_a_text_set_goes_in_after_it()
+    val t = signal("")
+    val v = text_field(t, 1)
+    var c = recorder()
+
+    c.take_focus(1)
+    v.paint(&c, LINE)
+    t.set("hello")
+    send(&c, v, LINE, [typed("x"), typed("y")])
+    assert_eq(t.read(), "helloxy")
+    assert(c.editing() == at(7))
+end a_key_in_the_frame_of_a_text_set_goes_in_after_it
+
+@test
+private a_program_that_sets_the_text_and_the_caret_has_both()
+    val t = signal("ab")
+    val v = text_field(t, 1)
+    var c = recorder()
+
+    // The caret where it already is, which is where it is asked for all the same.
+    c.take_focus(1)
+    c.edit(at(2))
+    v.paint(&c, LINE)
+    t.set("hello")
+    c.edit(at(2))
+    key(&c, v, LINE, typed("x"))
+    assert_eq(t.read(), "hexllo")
+
+    // And said first.
+    c.edit(Selection(1, 3))
+    t.set("another")
+    key(&c, v, LINE, typed("x"))
+    assert_eq(t.read(), "axther")
+end a_program_that_sets_the_text_and_the_caret_has_both
+
+@test
+private a_field_set_by_its_own_enter()
+    val t = signal("")
+    val next = signal("")
+    val v = text_field(t, 1, on_enter = () -> t.set(next.read()))
+    var c = recorder()
+
+    // A chat box, emptied.
+    c.take_focus(1)
+    send(&c, v, LINE, [typed("h"), typed("é"), press(Key.Enter)])
+    assert_eq(t.read(), "")
+    key(&c, v, LINE, typed("y"))
+    key(&c, v, LINE, typed("o"))
+    assert_eq(t.read(), "yo")
+
+    // One the handler fills, from a caret at the end and from one inside.
+    next.set("réponse")
+    key(&c, v, LINE, press(Key.Enter))
+    key(&c, v, LINE, typed("x"))
+    assert_eq(t.read(), "réponsex")
+
+    next.set("yes")
+    c.edit(at(1))
+    key(&c, v, LINE, press(Key.Enter))
+    key(&c, v, LINE, typed("x"))
+    assert_eq(t.read(), "yxes")
+end a_field_set_by_its_own_enter
+
+@test
+private a_program_that_rewrites_what_is_typed()
+    val t = signal("")
+    val v = text_field(t, 1)
+    var c = recorder()
+
+    // Thousands marked after every key, as a field for numbers does.
+    c.take_focus(1)
+    for (p, now) in [("1", "1"), ("2", "12"), ("3", "123"), ("4", "1,234"), ("5", "12,345")]
+        key(&c, v, LINE, typed(p))
+        t.set(now)
+
+    key(&c, v, LINE, typed("6"))
+    assert_eq(t.read(), "12,3456")
+
+    // And a letter refused.
+    key(&c, v, LINE, typed("z"))
+    t.set("123,456")
+    key(&c, v, LINE, typed("7"))
+    assert_eq(t.read(), "123,4567")
+end a_program_that_rewrites_what_is_typed
+
+@test
+private two_fields_on_one_signal()
+    val t = signal("")
+    val f = text_field(t, 1)
+    val g = text_area(t, 2)
+    var c = recorder()
+
+    // The area is left with its caret at the end, and the text grows under it.
+    c.take_focus(2)
+    f.paint(&c, LINE)
+    g.paint(&c, LINES)
+    c.take_focus(1)
+    for p in ["o", "n", "é"]
+        c.key(typed(p))
+        f.paint(&c, LINE)
+        g.paint(&c, LINES)
+        c.keys_done()
+
+    assert(t.read() == "oné" && c.editing() == at(4), "the one with the keyboard is as it was")
+
+    c.take_focus(2)
+    key(&c, g, LINES, typed("x"))
+    assert_eq(t.read(), "onéx")
+
+    // Left inside, it is found inside.
+    c.edit(at(1))
+    g.paint(&c, LINES)
+    c.take_focus(1)
+    f.paint(&c, LINE)
+    c.edit(at(5))
+    key(&c, f, LINE, typed("y"))
+    c.take_focus(2)
+    key(&c, g, LINES, typed("-"))
+    assert_eq(t.read(), "o-néxy")
+end two_fields_on_one_signal
+
+@test
+private a_drag_goes_on_from_the_end_of_a_text_set()
+    val t = signal("hello")
+    val v = text_field(t, 1)
+    var c = recorder()
+
+    down(&c, v, LINE, x_at(5), 14)
+    t.set("hello world")
+    drag(&c, v, LINE, x_at(5), 14)
+    assert(c.editing() == at(11), "held still")
+    drag(&c, v, LINE, x_at(9), 14)
+    assert(c.editing() == Selection(11, 9), s"${c.editing().anchor} ${c.editing().head}")
+
+    t.set("hi")
+    drag(&c, v, LINE, x_at(0), 14)
+    assert(c.editing().hi() <= 2, "nothing past a text got shorter")
+end a_drag_goes_on_from_the_end_of_a_text_set
 
 @test
 private another_fields_caret_does_not_scroll_this_one()
@@ -746,6 +947,28 @@ private text_the_program_changed_has_nothing_to_undo()
     send(&c, v, LINE, [chord("z"), chord("z")])
     assert_eq(t.read(), "ab", "only what was typed since")
 end text_the_program_changed_has_nothing_to_undo
+
+@test
+private edits_are_there_again_with_the_text_they_led_to()
+    val t = signal("")
+    val v = text_field(t, 1)
+    var c = recorder()
+
+    c.take_focus(1)
+    key(&c, v, LINE, typed("né"))
+    t.set("other")
+    send(&c, v, LINE, [chord("z"), chord("z", shift = true)])
+    assert_eq(t.read(), "other", "neither way")
+
+    // Typing goes on after the text put back, as an edit of its own.
+    t.set("né")
+    key(&c, v, LINE, typed("e"))
+    assert_eq(t.read(), "née")
+    key(&c, v, LINE, chord("z"))
+    assert(t.read() == "né" && c.editing() == at(3), t.read())
+    key(&c, v, LINE, chord("z"))
+    assert_eq(t.read(), "")
+end edits_are_there_again_with_the_text_they_led_to
 
 @test
 private each_field_keeps_its_own_edits()

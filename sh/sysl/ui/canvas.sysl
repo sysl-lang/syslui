@@ -349,6 +349,10 @@ trait Canvas
     // What arrived since the last frame, for whichever view has the focus.
     keys(*self) -> []const Press = no_keys()
 
+    // Nobody else is to have this frame's keys. A view that gave the keyboard away while it acted on them
+    // says so, or the next one painted would act on them again.
+    keys_spent(*self) = ()
+
     // The view `id`, which has the keyboard, wants Alt -- Option on a Mac -- to be a Meta key: Alt with
     // a character key arrives in `keys` as `Typed` of the key itself with `alt` set, and composes
     // nothing. Without it Option+e starts an accent on a Mac, and Alt+letter says nothing elsewhere.
@@ -1020,6 +1024,12 @@ impl Canvas for Recorder
     override watch_focus(*self, id: int, f: &Fn() -> unit) = self.board.watch(id, f)
 
     override keys(*self) -> []const Press = self.board.keys()
+
+    override keys_spent(*self)
+        if self.board.keys().len > 0 then self.tips.spent = true
+
+        self.board.spend()
+    end keys_spent
 
     override meta_keys(*self, id: int) = self.board.want_meta(id)
 

@@ -22,6 +22,10 @@ import sysl.seq.{Sequence, generate}
 // `c.hit(r, () -> on.set(!on.read()))` inside `paint` would allocate a box every frame per widget,
 // which is exactly the churn card 0203 was filed to measure; making it in the constructor and
 // storing it costs one field and turns a per-frame allocation into a per-rebuild one.
+//
+// **A control that writes a signal takes an `on_change`**, called with the new value once the signal holds
+// it, when the user changed it and never when the program did. A handler may write the signal itself. It is
+// not called where the value stays what it was: the chosen option tapped again, a slider held still.
 
 // The sizes, which a theme would own.
 //
@@ -127,8 +131,15 @@ impl View for Switch
     end paint
 
 // A switch bound to a boolean the application owns.
-switch(on: &Signal[bool], role: Role = Role.Primary) -> &View =
-    Switch(on, role, () -> on.set(!on.read()))
+switch(on: &Signal[bool], role: Role = Role.Primary, on_change: &Fn(bool) -> unit = b -> ()) -> &View =
+    Switch(on, role, flipping(on, on_change))
+
+// What a tap on a switch, a checkbox or a section's header does.
+private[ui] flipping(on: &Signal[bool], on_change: &Fn(bool) -> unit) -> &Fn() -> unit = () ->
+    val now = !on.read()
+
+    on.set(now)
+    on_change(now)
 
 // ## The checkbox
 
@@ -177,10 +188,10 @@ impl View for Box
 // makes the label part of the control rather than text sitting beside one. That is the composition
 // `style.sysl` was written for, arriving somewhere other than a button: a state-dependent view
 // wrapping a container wrapping a state-dependent leaf, and no widget had to be told about another.
-checkbox(on: &Signal[bool], label: string, role: Role = Role.Primary) -> &View
-    val flip: &Fn() -> unit = () -> on.set(!on.read())
-
-    Tappable(reactive((i, t) -> row([Box(on, role, i), text(label)], 8)), flip, "checkbox", false)
+checkbox(on: &Signal[bool], label: string, role: Role = Role.Primary,
+         on_change: &Fn(bool) -> unit = b -> ()) -> &View =
+    Tappable(reactive((i, t) -> row([Box(on, role, i), text(label)], 8)), flipping(on, on_change),
+             "checkbox", false)
 
 // ## The radio button
 
@@ -239,8 +250,12 @@ impl View for Dot
 // **A group is an `int` and its options are indices**, which is `tabs`'s choice made again and for
 // the same reason: an application has to name an option somewhere, and an index is the one name
 // every list of labels arrives with. A group over an enum is this call with `int(kind)`.
-radio(chosen: &Signal[int], at: int, label: string, role: Role = Role.Primary) -> &View
-    val pick: &Fn() -> unit = () -> if chosen.read() != at then chosen.set(at)
+radio(chosen: &Signal[int], at: int, label: string, role: Role = Role.Primary,
+      on_change: &Fn(int) -> unit = n -> ()) -> &View
+    val pick: &Fn() -> unit = () ->
+        if chosen.read() != at
+            chosen.set(at)
+            on_change(at)
 
     Tappable(reactive((i, t) -> row([Dot(chosen, at, role, i), text(label)], 8)), pick, "radio", false)
 end radio
@@ -253,8 +268,8 @@ end radio
 // rather than to a container. A group that owned a view could not put one option in one half of a
 // form and the rest in the other; this one can, because `radio` is callable on its own.
 radio_group(labels: []const string, chosen: &Signal[int], role: Role = Role.Primary,
-            spacing: int = 6) -> &View =
-    column(generate(labels.len, i -> radio(chosen, int(i), labels[i], role)), spacing)
+            spacing: int = 6, on_change: &Fn(int) -> unit = n -> ()) -> &View =
+    column(generate(labels.len, i -> radio(chosen, int(i), labels[i], role, on_change)), spacing)
 
 // ## The slider
 
@@ -300,6 +315,8 @@ struct Slider[T: Eq + PartialOrd]
     // whatever is behind, so the region is claimed with an action that does nothing.
     grab: &Fn() -> unit
 
+    on_change: &Fn(T) -> unit
+
     // The value `d` past `lo` lands on: the nearest whole number of steps, never past either end.
     //
     // **A step that does not divide the range leaves `hi` unreachable**, the last value being the
@@ -337,7 +354,10 @@ struct Slider[T: Eq + PartialOrd]
     private unit(self) -> real =
         if self.grid() > 0.0 then self.grid() else (real(self.hi) - real(self.lo)) / 100.0
 
-    private put(self, want: T) = if want != self.value.read() then self.value.set(want)
+    private put(self, want: T)
+        if want != self.value.read()
+            self.value.set(want)
+            (self.on_change)(want)
 
 impl[T: Eq + PartialOrd] View for Slider[T]
     measure(&self, c: *Canvas, avail: Size) -> Size = Size(self.width, KNOB)
@@ -377,6 +397,9 @@ impl[T: Eq + PartialOrd] View for Slider[T]
                     Key.End -> self.put(self.snap(span))
                     _ -> ()
 
+            // As a field's: the key that moved the keyboard on is not the next view's too.
+            if c.focus() != self.id then c.keys_spent()
+
         val v = self.value.read()
         val clamped = if v < self.lo then self.lo elif v > self.hi then self.hi else v
 
@@ -406,10 +429,12 @@ impl[T: Eq + PartialOrd] View for Slider[T]
 // `real` alike: `slider(volume, 0, 100, 260)`, `slider(gain, 0.0, 1.0, 260)`,
 // `slider(cutoff, 20.0, 2000.0, 260, step = 10.0)`. A step of zero, the default, is the finest grid
 // `T` holds: an `int` slider moves by whole numbers and a `real` one moves continuously. Give it an `id` and arrows, Home and End move it once
-// it has been tapped.
+// it has been tapped. `on_change` is called for each value a drag passes through and for each key. While
+// the pointer is held the value is where the pointer is, so a handler that writes another is asked again
+// each frame.
 slider[T: Eq + PartialOrd + Zero](value: &Signal[T], lo: T, hi: T, width: int, step: T = T.zero(),
-               role: Role = Role.Primary, id: int = NOBODY) -> &View =
-    Slider(value, lo, hi, width, step, id, role, () -> ())
+               role: Role = Role.Primary, id: int = NOBODY, on_change: &Fn(T) -> unit = v -> ()) -> &View =
+    Slider(value, lo, hi, width, step, id, role, () -> (), on_change)
 
 // ## The two that take no input
 

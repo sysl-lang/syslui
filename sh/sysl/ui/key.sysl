@@ -191,6 +191,9 @@ struct Keyboard
     // still being typed in when the press was inside it**, so taking it back is not an arrival.
     left: int = NOBODY
 
+    // What that view had selected when the press took the keyboard from it.
+    left_sel: Selection = nothing_selected()
+
     // What each field remembers, by its id.
     private written: Buf[&Writing] = buf()
 
@@ -249,6 +252,9 @@ struct Keyboard
     // What this frame's keys are, for whoever has the focus.
     keys(*self) -> []const Press = self.presses.view()
 
+    // This frame's keys have been acted on, and whoever has the focus now is not to have them too.
+    spend(*self) = self.presses = buf()
+
     // Forget this frame's keys and the press that came with them. **`render` calls it at the end of
     // a frame**, which is the only moment either is certainly finished with.
     reset(*self)
@@ -263,7 +269,9 @@ struct Keyboard
     // here because a tap does not last long enough to be noticed any other way.
     moved(*self, x: int, y: int, down: bool)
         if down && !self.was_down
-            if !self.fresh then self.left = self.focus
+            if !self.fresh
+                self.left = self.focus
+                self.left_sel = self.sel
 
             self.focus = NOBODY
             self.tap_x = x
@@ -289,13 +297,15 @@ struct Keyboard
     // Give the keyboard to `id`, and start it with an empty caret if it did not have it before.
     //
     // **A press inside the view that had it is not a change**: the caret is where it was, which is what
-    // a press with Shift held extends from.
+    // a press with Shift held extends from. **Nor is one that went to another view and came back in the
+    // same frame**, which is what an `on_blur` that takes the keyboard back does.
     take(*self, id: int)
         if self.focus != id
             self.focus = id
             self.kill = self.kill.ended()
 
-            if !self.fresh || self.left != id
+            if self.fresh && self.left == id then self.sel = self.left_sel
+            else
                 self.sel = nothing_selected()
                 self.writing(id) match
                     Some(w) -> w.here = false
@@ -303,11 +313,14 @@ struct Keyboard
     end take
 
     // Where the focused view's caret is now. **Said by the program before the field has been painted, it
-    // stands**, in place of where a field given the keyboard would put it.
+    // stands**, in place of where a field given the keyboard would put it, or one whose text the program
+    // replaced.
     edit(*self, sel: Selection)
         self.sel = sel
         self.writing(self.focus) match
-            Some(w) -> w.here = true
+            Some(w) ->
+                w.here = true
+                w.held = None
             None -> ()
 
     // The focused view `id` asks to be told when it stops being the focused one. Called each frame it

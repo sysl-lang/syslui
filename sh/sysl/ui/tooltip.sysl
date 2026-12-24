@@ -54,6 +54,9 @@ struct Tips
     // The window, which `render` records and a tip is kept inside.
     window: Rect
 
+    // Whether a key came in the frame being drawn and is spent, so that nobody painted since can see it.
+    spent: bool = false
+
     // Start a frame worth `dt` seconds.
     tick(*self, dt: real)
         if self.asked
@@ -65,6 +68,7 @@ struct Tips
         self.since = if self.raised then 0.0 else self.since + dt
         self.asked = false
         self.raised = false
+        self.spent = false
     end tick
 
     // The tipped view at `r` -- where it landed, after any transform -- has the pointer. Is its tip
@@ -83,7 +87,7 @@ struct Tips
             self.hushed = false
             self.rested = if self.since < TIP_HANDOFF then TIP_DELAY else 0.0
 
-        if poked then self.hushed = true
+        if poked || self.spent then self.hushed = true
 
         val due = !self.hushed && self.rested >= TIP_DELAY
 

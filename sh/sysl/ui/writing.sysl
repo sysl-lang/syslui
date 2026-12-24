@@ -38,6 +38,11 @@ struct Writing
     // where its caret goes.
     private[ui] here: bool = false
 
+    // The text the field left in its signal when it was last painted with the keyboard, which is the one
+    // its caret is a place in. `None` once somebody has said since where the caret goes: that place is in
+    // the text there is now.
+    private[ui] held: Option[string] = None
+
     // How many points the text is scrolled sideways, and which line is at the top.
     private[ui] left: int = 0
     private[ui] top: usize = 0
@@ -60,6 +65,21 @@ struct Writing
     private past: Buf[Past] = buf()
     private future: Buf[Past] = buf()
     private doing: Doing = Doing.Other
+
+    // Where `sel`, made in the text the field held, is in `s`, the text there is now. **They differ only
+    // when the program wrote the signal**, since what the field does to its own text it holds.
+    //
+    // What a drag extends by goes along, and a run of typing ends. **The edits are left alone**: undo and
+    // redo check for the text they lead to, so they do nothing in any other and still work in that one.
+    private[ui] carried(*self, sel: Selection, s: string) -> Selection
+        self.held match
+            Some(t) if t != s ->
+                self.goal = None
+                self.grip = moved_with(self.grip, t, s)
+                self.doing = Doing.Other
+                moved_with(sel, t, s)
+            _ -> sel
+    end carried
 
     // `was` became `now`. **Typing runs together until a new word begins, and so does erasing**, as long
     // as nothing came between: a caret moved is the end of a run, and so is a press.
@@ -129,6 +149,23 @@ private[ui] nothing_written(id: int, here: bool = false) -> &Writing
     w.here = here
     w
 end nothing_written
+
+// A selection made in `was` as it is in `now`, which the program put there instead.
+//
+// **A caret at the end stays at the end, and one inside keeps its place**, as near as there is a character's
+// start in the new text. All of the text selected is still all of it; a selection of less is dropped, since
+// what it was of may be gone, and leaves its caret.
+private[ui] moved_with(sel: Selection, was: string, now: string) -> Selection
+    if !sel.empty() && sel.lo() == 0 && sel.hi() >= was.len
+        return if sel.head == 0 then Selection(now.len, 0) else Selection(0, now.len)
+
+    if sel.head >= was.len then return Selection(now.len, now.len)
+
+    val bs = boundaries(now)
+    val at = bs[slot(bs.view(), sel.head)]
+
+    Selection(at, at)
+end moved_with
 
 // The difference between two texts, `now` being `was` with one run replaced and the caret left after
 // what replaced it, which is how every edit in `edit.sysl` leaves it.
