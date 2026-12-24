@@ -186,6 +186,22 @@ as a progress bar's fill does, so a jittery measurement reads as a needle settli
 `success` colour while the *reading* is inside the band, edges included, and the role's colour
 outside it. A reading past either end pins to that end, and one that is not a number draws no needle.
 
+### Told of a change by the user
+
+`switch`, `checkbox`, `radio`, `radio_group`, `slider`, `tabs`, `section`, `text_field` and `text_area`
+each take an `on_change`, called with the new value after the user changed it:
+
+```
+checkbox(grid, "Grid", on_change = on -> save("grid", on))
+slider(volume, 0, 100, 260, on_change = v -> player.volume(v))
+```
+
+**It is never called for a value the program wrote**, which is what tells it from watching the signal: a
+handler that writes the signal does not call itself. The signal holds the new value by the time it is
+called, and it is not called where the value stays what it was, as when the chosen option is tapped again.
+A slider calls it for each value a drag passes through; while the pointer is held the value is where the
+pointer is, so a handler that writes another is asked again each frame. It defaults to doing nothing.
+
 ## Theming
 
 A `Theme` is a palette and a handful of metrics: six role colours, a text colour for labels on filled
@@ -838,6 +854,26 @@ the text and the field keeps the keyboard: staying focused after a submit, or pu
 back after a cancel, is the application's line to write. In an area Enter stays a newline, so it has
 only `on_escape`. Both default to doing nothing, which is what the keys did before. A frame that was a
 press in the field ignores its keys, Enter among them, as it always ignored the letters.
+
+### Told of an edit
+
+```
+text_field(amount, id = 1, on_change = s -> amount.set(digits_of(s)))
+text_area(notes, id = 2, on_change = s -> autosave(s))
+```
+
+**`on_change` is called with the new text after the user changed it**: typing, a paste, a cut, a delete, an
+undo or a redo. It is never called for a text the program set, so a handler may write the signal, empty it
+or take the field away. What it writes is what that frame draws, so a letter it refuses is never seen, and
+the caret follows by the rule above for a text the program sets.
+
+The keys of one frame are one change, told once with the text they led to, and before the frame's
+`on_enter` or `on_escape`. Keys that leave the text as it was, a caret moved or a letter typed over itself,
+are no change. A handler that moves the keyboard on, as from digit to digit of a code, does not hand the
+next field the key that did it.
+
+**Text composed with an input method is told when it is committed**, as one change however many characters
+it is; what is still being composed is not in the text, and nothing is called for it.
 
 ### The keys and the four modifiers (since 0.1.16)
 

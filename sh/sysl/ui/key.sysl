@@ -249,6 +249,9 @@ struct Keyboard
     // What this frame's keys are, for whoever has the focus.
     keys(*self) -> []const Press = self.presses.view()
 
+    // This frame's keys have been acted on, and whoever has the focus now is not to have them too.
+    spend(*self) = self.presses = buf()
+
     // Forget this frame's keys and the press that came with them. **`render` calls it at the end of
     // a frame**, which is the only moment either is certainly finished with.
     reset(*self)

@@ -155,7 +155,7 @@ end nothing_written
 // **A caret at the end stays at the end, and one inside keeps its place**, as near as there is a character's
 // start in the new text. All of the text selected is still all of it; a selection of less is dropped, since
 // what it was of may be gone, and leaves its caret.
-private moved_with(sel: Selection, was: string, now: string) -> Selection
+private[ui] moved_with(sel: Selection, was: string, now: string) -> Selection
     if !sel.empty() && sel.lo() == 0 && sel.hi() >= was.len
         return if sel.head == 0 then Selection(now.len, 0) else Selection(0, now.len)
 

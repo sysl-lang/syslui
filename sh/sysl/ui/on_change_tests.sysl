@@ -1,0 +1,475 @@
+module sh.sysl.ui
+@tests
+
+import sysl.buf.{Buf, buf}
+
+// What `on_change` is told, by each control and for each kind of edit: the user's own changes, once each and
+// with the signal already holding the new value, and nothing the program writes.
+//
+// A character is eight points wide and a line sixteen tall, and a field's text starts six in from its corner.
+
+private val FIELD_BOX: Rect = Rect(0, 0, 200, 28)
+private val AREA_BOX: Rect = Rect(0, 0, 200, 60)
+private val TRACK_BOX: Rect = Rect(0, 0, 220, 16)
+
+// What a handler was told, in order, and what the signal held each time.
+private struct Told
+    said: string = ""
+
+    // `now` is what the handler was given and `held` what the signal had by then.
+    hear(*self, now: string, held: string)
+        self.said += if now == held then s"[$now]" else s"[$now but $held]"
+
+    // What was said since the last time this was asked.
+    since(*self) -> string
+        val s = self.said
+
+        self.said = ""
+        s
+end Told
+
+private told() -> &Told = Told()
+
+// A field or an area over `t` that tells `log` of each change.
+private telling(t: &Signal[string], log: &Told, area: bool = false) -> &View =
+    if area then text_area(t, 1, on_change = s -> log.hear(s, t.read()))
+    else text_field(t, 1, on_change = s -> log.hear(s, t.read()))
+
+private box_of(area: bool) -> Rect = if area then AREA_BOX else FIELD_BOX
+
+private frame_of(c: *Recorder, v: &View, r: Rect, ps: []const Press)
+    for p in ps
+        c.key(p)
+
+    v.paint(c, r)
+    c.keys_done()
+end frame_of
+
+private shortcut(t: string, shift: bool = false) -> Press =
+    press(Key.Typed(t), shift = shift, ctrl = !COMMAND_IS_CMD, cmd = COMMAND_IS_CMD)
+
+private drawn(c: *Recorder, v: &View, r: Rect, ps: []const Press) -> string
+    c.ops = buf()
+    frame_of(c, v, r, ps)
+    c.dump()
+end drawn
+
+// ## A field and an area
+
+@test
+private each_kind_of_edit_is_told_once()
+    for area in [false, true]
+        val t = signal("")
+        val log = told()
+        val v = telling(t, log, area)
+        val r = box_of(area)
+        var c = recorder()
+
+        c.take_focus(1)
+        frame_of(&c, v, r, [])
+        assert_eq(log.since(), "", "given the keyboard")
+
+        frame_of(&c, v, r, [typed("n")])
+        frame_of(&c, v, r, [typed("é")])
+        assert_eq(log.since(), "[n][né]", "typing")
+
+        frame_of(&c, v, r, [press(Key.Backspace)])
+        assert_eq(log.since(), "[n]", "Backspace")
+
+        frame_of(&c, v, r, [press(Key.Left)])
+        frame_of(&c, v, r, [press(Key.Delete)])
+        assert_eq(log.since(), "[]", "Delete, and an arrow is no edit")
+
+        c.set_clipboard("one two")
+        frame_of(&c, v, r, [shortcut("v")])
+        assert_eq(log.since(), "[one two]", "a paste")
+
+        frame_of(&c, v, r, [shortcut("a")])
+        frame_of(&c, v, r, [shortcut("c")])
+        assert_eq(log.since(), "", "selecting and copying")
+
+        frame_of(&c, v, r, [shortcut("x")])
+        assert_eq(log.since(), "[]", "a cut")
+
+        frame_of(&c, v, r, [shortcut("z")])
+        assert_eq(log.since(), "[one two]", "undo")
+
+        frame_of(&c, v, r, [shortcut("z", shift = true)])
+        assert_eq(log.since(), "[]", "redo")
+end each_kind_of_edit_is_told_once
+
+@test
+private an_edit_that_leaves_the_text_is_not_told()
+    for area in [false, true]
+        val t = signal("ab")
+        val log = told()
+        val v = telling(t, log, area)
+        val r = box_of(area)
+        var c = recorder()
+
+        c.take_focus(1)
+        c.edit(Selection(0, 0))
+        frame_of(&c, v, r, [press(Key.Backspace)])
+        frame_of(&c, v, r, [shortcut("z")])
+        frame_of(&c, v, r, [shortcut("x")])
+        c.set_clipboard("")
+        frame_of(&c, v, r, [shortcut("v")])
+        frame_of(&c, v, r, [press(Key.Escape)])
+        assert_eq(log.since(), "", "nothing to delete, undo, cut or paste")
+
+        frame_of(&c, v, r, [typed("x"), press(Key.Backspace)])
+        assert_eq(log.since(), "", "there and back in one frame")
+
+        c.edit(Selection(0, 1))
+        frame_of(&c, v, r, [typed("a")])
+        assert_eq(log.since(), "", "a letter over itself")
+        assert_eq(t.read(), "ab")
+end an_edit_that_leaves_the_text_is_not_told
+
+@test
+private the_pointer_in_a_field_is_not_told()
+    val t = signal("one two")
+    val log = told()
+    val v = telling(t, log)
+    var c = recorder()
+
+    c.point(20, 14, true)
+    frame_of(&c, v, FIELD_BOX, [])
+    c.point(50, 14, true)
+    frame_of(&c, v, FIELD_BOX, [])
+    c.point(50, 14, false)
+    frame_of(&c, v, FIELD_BOX, [])
+
+    assert(!c.editing().empty(), "something was selected")
+    assert_eq(log.since(), "")
+end the_pointer_in_a_field_is_not_told
+
+@test
+private the_keys_of_one_frame_are_one_change()
+    val t = signal("")
+    val log = told()
+    val v = telling(t, log)
+    var c = recorder()
+
+    c.take_focus(1)
+    frame_of(&c, v, FIELD_BOX, [typed("a"), typed("b"), typed("c")])
+    assert_eq(log.since(), "[abc]")
+
+    // What an input method commits is one press however many characters it is.
+    frame_of(&c, v, FIELD_BOX, [typed("日本語")])
+    assert_eq(log.since(), "[abc日本語]")
+end the_keys_of_one_frame_are_one_change
+
+@test
+private an_areas_enter_is_an_edit_and_a_fields_is_not()
+    val t = signal("")
+    val log = told()
+    var c = recorder()
+
+    c.take_focus(1)
+    frame_of(&c, telling(t, log), FIELD_BOX, [press(Key.Enter)])
+    assert_eq(log.since(), "")
+
+    frame_of(&c, telling(t, log, true), AREA_BOX, [press(Key.Enter)])
+    assert_eq(log.since(), "[\n]")
+end an_areas_enter_is_an_edit_and_a_fields_is_not
+
+@test
+private a_text_the_program_sets_is_not_told()
+    for area in [false, true]
+        val t = signal("")
+        val log = told()
+        val v = telling(t, log, area)
+        val r = box_of(area)
+        var c = recorder()
+
+        t.set("before")
+        frame_of(&c, v, r, [])
+        c.take_focus(1)
+        frame_of(&c, v, r, [])
+        t.set("focused")
+        frame_of(&c, v, r, [])
+        frame_of(&c, v, r, [])
+        assert_eq(log.since(), "")
+
+        // Only the letter typed after it, once.
+        t.set("set")
+        c.edit(Selection(3, 3))
+        frame_of(&c, v, r, [typed("x")])
+        frame_of(&c, v, r, [])
+        assert_eq(log.since(), "[setx]")
+end a_text_the_program_sets_is_not_told
+
+@test
+private a_field_without_the_keyboard_is_told_nothing()
+    val t = signal("")
+    val log = told()
+    var c = recorder()
+
+    c.take_focus(2)
+    frame_of(&c, telling(t, log), FIELD_BOX, [typed("x")])
+    assert(log.since() == "" && t.read() == "")
+end a_field_without_the_keyboard_is_told_nothing
+
+@test
+private a_change_is_told_before_the_enter_of_its_frame()
+    val t = signal("")
+    val log = told()
+    val v = text_field(t, 1, on_enter = () -> log.hear("enter " + t.read(), "enter " + t.read()),
+                       on_change = s -> t.set(s + "!"))
+    var c = recorder()
+
+    c.take_focus(1)
+    frame_of(&c, v, FIELD_BOX, [typed("a"), press(Key.Enter)])
+    assert_eq(log.since(), "[enter a!]", "and the submit has what the handler made of it")
+end a_change_is_told_before_the_enter_of_its_frame
+
+// ## A handler that acts on the field
+
+@test
+private a_handler_that_writes_the_signal_is_not_told_of_it()
+    for area in [false, true]
+        val t = signal("")
+        val log = told()
+        val fix: &Fn(string) -> unit = s ->
+            log.hear(s, t.read())
+            t.set(s.replace_all("a", "AA"))
+        val v = if area then text_area(t, 1, on_change = fix) else text_field(t, 1, on_change = fix)
+        val r = box_of(area)
+        var c = recorder()
+
+        c.take_focus(1)
+        frame_of(&c, v, r, [typed("a")])
+        frame_of(&c, v, r, [])
+        assert_eq(log.since(), "[a]")
+        assert_eq(t.read(), "AA")
+
+        // The caret was at the end and is still, and inside it keeps its place.
+        frame_of(&c, v, r, [typed("b")])
+        assert_eq(t.read(), "AAb")
+        c.edit(Selection(1, 1))
+        frame_of(&c, v, r, [typed("c")])
+        frame_of(&c, v, r, [typed("d")])
+        assert_eq(t.read(), "AcdAb")
+        assert_eq(log.since(), "[AAb][AcAb][AcdAb]")
+end a_handler_that_writes_the_signal_is_not_told_of_it
+
+@test
+private what_a_handler_writes_is_what_the_frame_draws()
+    for area in [false, true]
+        val t = signal("12")
+        val digits: &Fn(string) -> unit = s -> if s.contains("z") then t.set(s.replace_all("z", ""))
+        val v = if area then text_area(t, 1, on_change = digits) else text_field(t, 1, on_change = digits)
+        val r = box_of(area)
+        var c = recorder()
+
+        c.take_focus(1)
+        c.edit(Selection(2, 2))
+
+        val before = drawn(&c, v, r, [])
+        val refused = drawn(&c, v, r, [typed("z")])
+
+        assert_eq(refused, before, "a letter refused is never seen")
+        assert_eq(drawn(&c, v, r, []), before, "nor in the frame after")
+end what_a_handler_writes_is_what_the_frame_draws
+
+@test
+private a_caret_the_handler_places_is_where_it_is_drawn()
+    val t = signal("")
+    val c: &Recorder = recorder()
+    val v = text_field(t, 1, on_change = s ->
+        t.set("(" + s + ")")
+        c.edit(Selection(2, 2)))
+
+    c.take_focus(1)
+
+    val shown = drawn(&*c, v, FIELD_BOX, [typed("a")])
+
+    assert(shown.contains(s"fill ${6 + 8 * 2},6 2x16 #${dark().ink}\n"), shown)
+    assert_eq(drawn(&*c, v, FIELD_BOX, []), shown, "and stays there")
+end a_caret_the_handler_places_is_where_it_is_drawn
+
+@test
+private a_handler_that_empties_the_field()
+    for area in [false, true]
+        val t = signal("")
+        val log = told()
+        val clear: &Fn(string) -> unit = s ->
+            log.hear(s, t.read())
+            t.set("")
+        val v = if area then text_area(t, 1, on_change = clear) else text_field(t, 1, on_change = clear)
+        val r = box_of(area)
+        var c = recorder()
+
+        c.take_focus(1)
+        frame_of(&c, v, r, [typed("né")])
+        frame_of(&c, v, r, [])
+        assert(t.read() == "" && c.editing() == Selection(0, 0))
+
+        frame_of(&c, v, r, [typed("x")])
+        frame_of(&c, v, r, [shortcut("z")])
+        assert_eq(log.since(), "[né][x]", "and there is nothing to undo in an empty one")
+end a_handler_that_empties_the_field
+
+@test
+private a_handler_that_removes_the_field()
+    val t = signal("")
+    val log = told()
+    val tree = signal(text("nothing yet"))
+    var c = recorder()
+
+    tree.set(text_field(t, 1, on_change = s ->
+        log.hear(s, t.read())
+        tree.set(text("gone"))))
+    c.take_focus(1)
+
+    // The tree is the only thing that holds the field, and it is painted to the end of its frame.
+    c.key(typed("x"))
+    tree.read().paint(&c, FIELD_BOX)
+    c.keys_done()
+    c.key(typed("y"))
+    tree.read().paint(&c, FIELD_BOX)
+    c.keys_done()
+
+    assert_eq(log.since(), "[x]")
+    assert_eq(t.read(), "x")
+end a_handler_that_removes_the_field
+
+@test
+private a_handler_that_moves_the_keyboard_on_keeps_the_key()
+    val a = signal("")
+    val b = signal("")
+    val c: &Recorder = recorder()
+    val v = column([text_field(a, 1, on_change = s -> c.take_focus(2)), text_field(b, 2)], 0)
+    val r = Rect(0, 0, 200, 56)
+
+    c.take_focus(1)
+    frame_of(&*c, v, r, [typed("1")])
+    assert(a.read() == "1" && b.read() == "", s"${a.read()} ${b.read()}")
+
+    frame_of(&*c, v, r, [typed("2")])
+    assert(a.read() == "1" && b.read() == "2", s"${a.read()} ${b.read()}")
+end a_handler_that_moves_the_keyboard_on_keeps_the_key
+
+// ## The controls with a value
+
+@test
+private a_switch_a_checkbox_and_a_section_tell_of_a_tap()
+    val on = signal(false)
+    val log = told()
+    val tell: &Fn(bool) -> unit = b -> log.hear(s"$b", s"${on.read()}")
+
+    for v in [switch(on, on_change = tell), checkbox(on, "label", on_change = tell),
+              section("Shapes", on, text("body"), on_change = tell)]
+        var c = recorder()
+
+        on.set(false)
+        v.paint(&c, Rect(0, 0, 100, 24))
+        assert_eq(log.since(), "", "painted, or set by the program")
+
+        c.taps.tap(20, 9)
+        c.taps.tap(20, 9)
+        assert_eq(log.since(), "[true][false]")
+end a_switch_a_checkbox_and_a_section_tell_of_a_tap
+
+@test
+private a_handler_may_put_a_checkbox_back()
+    val on = signal(false)
+    val n = signal(0)
+    var c = recorder()
+
+    checkbox(on, "label", on_change = b ->
+        n.set(n.read() + 1)
+        on.set(false)).paint(&c, Rect(0, 0, 66, 18))
+
+    c.taps.tap(20, 9)
+    c.taps.tap(20, 9)
+    assert(!on.read() && n.read() == 2)
+end a_handler_may_put_a_checkbox_back
+
+@test
+private a_radio_tells_of_another_option_and_not_of_the_same()
+    val chosen = signal(0)
+    val log = told()
+    var c = recorder()
+
+    radio_group(["a", "b", "c"], chosen, on_change = i -> log.hear(s"$i", s"${chosen.read()}"))
+        .paint(&c, Rect(0, 0, 100, 66))
+
+    c.taps.tap(9, 57)
+    c.taps.tap(9, 57)
+    assert_eq(log.since(), "[2]")
+
+    chosen.set(1)
+    c.taps.tap(9, 33)
+    assert_eq(log.since(), "", "set by the program, and then tapped")
+    c.taps.tap(9, 9)
+    assert_eq(log.since(), "[0]")
+end a_radio_tells_of_another_option_and_not_of_the_same
+
+@test
+private tabs_tell_of_another_tab_and_not_of_the_same()
+    val chosen = signal(0)
+    val log = told()
+    val v = tabs(["A", "B"], chosen, i -> text("panel"), on_change = i -> log.hear(s"$i", s"${chosen.read()}"))
+    var c = recorder()
+
+    v.paint(&c, Rect(0, 0, 200, 100))
+    c.taps.tap(5, 10)
+    assert_eq(log.since(), "", "the one that was chosen")
+
+    val wide = dark().pad * 2 + 8
+
+    c.taps.tap(wide + 5, 10)
+    c.taps.tap(wide + 5, 10)
+    assert_eq(log.since(), "[1]")
+
+    chosen.set(0)
+    assert_eq(log.since(), "", "set by the program")
+end tabs_tell_of_another_tab_and_not_of_the_same
+
+@test
+private a_slider_tells_of_each_value_a_drag_and_a_key_give_it()
+    val n = signal(0)
+    val log = told()
+    val v = slider(n, 0, 10, 220, id = 1, on_change = i -> log.hear(s"$i", s"${n.read()}"))
+    var c = recorder()
+
+    // The travel is 204, and the knob's middle is eight in.
+    c.point(8 + 102, 8, true)
+    frame_of(&c, v, TRACK_BOX, [])
+    frame_of(&c, v, TRACK_BOX, [])
+    assert_eq(log.since(), "[5]", "held still, it is told once")
+
+    c.point(8 + 204, 8, true)
+    frame_of(&c, v, TRACK_BOX, [])
+    c.point(8 + 204, 8, false)
+    frame_of(&c, v, TRACK_BOX, [])
+    assert_eq(log.since(), "[10]")
+
+    frame_of(&c, v, TRACK_BOX, [press(Key.Right)])
+    assert_eq(log.since(), "", "at the end already")
+
+    frame_of(&c, v, TRACK_BOX, [press(Key.Left), press(Key.Left)])
+    assert_eq(log.since(), "[9][8]", "each key a step")
+
+    n.set(3)
+    frame_of(&c, v, TRACK_BOX, [])
+    assert_eq(log.since(), "", "set by the program")
+end a_slider_tells_of_each_value_a_drag_and_a_key_give_it
+
+@test
+private a_slider_whose_handler_keeps_it_under_a_limit()
+    val x = signal(0.0)
+    val v = slider(x, 0.0, 1.0, 220, id = 1, on_change = d -> if d > 0.5 then x.set(0.5))
+    var c = recorder()
+
+    c.point(8 + 204, 8, true)
+    frame_of(&c, v, TRACK_BOX, [])
+    frame_of(&c, v, TRACK_BOX, [])
+    assert_eq(x.read(), 0.5)
+
+    c.point(8 + 204, 8, false)
+    frame_of(&c, v, TRACK_BOX, [press(Key.End), press(Key.Home)])
+    assert_eq(x.read(), 0.0, "a key goes on from what the handler left")
+end a_slider_whose_handler_keeps_it_under_a_limit

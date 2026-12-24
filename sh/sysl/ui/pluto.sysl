@@ -416,6 +416,8 @@ impl Canvas for PlutoCanvas
 
     override keys(*self) -> []const Press = self.board.keys()
 
+    override keys_spent(*self) = self.board.spend()
+
     override meta_keys(*self, id: int) = self.board.want_meta(id)
 
     override window_focused(*self) -> bool = self.board.active
