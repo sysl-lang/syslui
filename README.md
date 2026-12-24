@@ -909,6 +909,9 @@ edge of the window cuts none of it off. A modifier written after `on_tap` draws 
 goes before it. To look pressed while a key is held, the view asks `i.pressed()` in a `reactive`, as for the
 pointer. With no id it is reached by the pointer alone and is drawn as it always was.
 
+**`.on_tap_at(f, id)` says where as well**: `f` is given `Some((x, y))`, where the press went down in points from
+the view's own corner, whatever scrolls or scales it, or `None` from the keyboard, which presses no place.
+
 **`c.focus_next()` and `c.focus_previous()` move the keyboard** through the views with an id, in the order
 the last frame drew them: fields, editors and sliders too, wrapping round, passing over a disabled button,
 and scrolling the new one into sight. **Tab does nothing by itself**, because an editor types it and a
@@ -1166,6 +1169,17 @@ finger on the frame after it moved. A list whose content fits takes neither, so 
 around it. The list scrolls vertically only, so a sideways drag never starts one and is left for
 whatever inside wants it.
 
+**`.on_wheel(f)` hears the wheel over any view**, after whatever is inside it: `f(dx, dy)` answers `true` for a turn
+it used and `false` to leave it to what is around. A list inside leaves a turn only when it is at its end
+already, and the glide that brought it there does not count, however long it goes on: the wheel must have
+rested 0.3 seconds. The wheel says how far it turned and not whether a finger is still down, so a pause is all
+there is to tell a new flick by. With `once = true`, a turn `f` used is the last anything hears until such a
+rest, so that one flick turns one page:
+
+```
+scroll(page, offset).on_wheel((dx, dy) -> dy != 0 && turn_page(if dy < 0 then 1 else -1), once = true)
+```
+
 **A tap now lands at the release, not at the press**, because only then is it known that the press
 was not the start of a drag — a finger scrolling a list of buttons must not press the one it happened
 to land on. And a press that wanders off what it went down on and lets go elsewhere taps nothing.
@@ -1185,8 +1199,9 @@ finger and a wheel alike. A backend without them has lists that scroll only by t
 
 **What a frame loop owes**: `release(x, y)` for a button coming up, in place of `point(x, y, false)`
 and of calling the hit list itself; `spin(dx, dy)` for each wheel event, in points and in that sense,
-with the platform's natural-scrolling setting already applied; and `render`, which forgets a turn
-nobody was under the pointer to take. The recorder has the same two, which is how the tests drive it.
+with the platform's natural-scrolling setting already applied, before the frame's `tick`, whose `rested` is
+what a pause of the wheel is measured by; and `render`, which forgets a turn nobody was under the pointer to
+take. The recorder has the same two, which is how the tests drive it.
 
 **There is no fling.** A finger lifted mid-drag stops the content where it is; momentum would need a
 velocity remembered per list between frames, and the canvas has nowhere keyed to keep one yet.

@@ -1,0 +1,409 @@
+module sh.sysl.ui
+
+import sh.sysl.plutovg
+import sysl.seq.generate
+
+// `on_wheel` and `on_tap_at`. A frame here is `frame`: turns told, then the clock, then the paint, which is
+// the order a frame loop has them in.
+
+private val WINDOW: Rect = Rect(0, 0, 100, 100)
+
+private const STEP: real = 0.016
+
+// 320 points of rows in a window of 100, so 220 to go.
+private rows(offset: &Signal[int]) -> &View = scroll(column(generate(20usize, i -> text("x")), 0), offset, 100)
+
+private over() -> Recorder
+    var c = recorder()
+
+    c.point(40, 50)
+    c
+end over
+
+private frame(c: *Recorder, v: &View, dx: real, dy: real, dt: real = STEP, rested: real = 0.0)
+    c.spin(dx, dy)
+    c.tick(dt, rested)
+    c.taps.reset()
+    render(v, c, WINDOW)
+end frame
+
+// The wheel stands still for `s` seconds of a loop that goes on drawing.
+private pause(c: *Recorder, v: &View, s: real)
+    for _ in 0..<int(s / STEP) + 1
+        c.tick(STEP)
+        c.taps.reset()
+        render(v, c, WINDOW)
+
+// What an `on_wheel` was told, one `dx,dy ` a call.
+private told(said: &Signal[string], v: &View, use: bool, once: bool = false) -> &View
+    val hear: &Fn(int, int) -> bool = (dx, dy) ->
+        said.set(said.read() + s"${dx},${dy} ")
+        use
+
+    v.on_wheel(hear, once = once)
+end told
+
+// A view shown at a scale, moved by (10, 20).
+private struct Scaled
+    child: &View
+    k: real
+
+impl View for Scaled
+    measure(&self, c: *Canvas, avail: Size) -> Size = avail
+
+    paint(&self, c: *Canvas, r: Rect)
+        c.push_transform(self.k, 10.0, 20.0)
+        self.child.paint(c, Rect(0, 0, 40, 30))
+        c.pop_transform()
+
+@test
+private a_list_at_its_end_leaves_the_wheel_to_the_view_around_it()
+    val offset = signal(200)
+    val said = signal("")
+    val v = told(said, rows(offset), true)
+    var c = over()
+
+    // The turn that arrives at the end is the list's.
+    frame(&c, v, 0.0, -30.0)
+    assert_eq(offset.read(), 220)
+    assert_eq(said.read(), "")
+
+    pause(&c, v, 0.4)
+    frame(&c, v, 0.0, -30.0)
+    assert_eq(offset.read(), 220)
+    assert_eq(said.read(), "0,-30 ")
+
+    // And at the other end, from a list that began there.
+    offset.set(0)
+    pause(&c, v, 0.4)
+    frame(&c, v, 0.0, 12.0)
+    assert_eq(said.read(), "0,-30 0,12 ")
+end a_list_at_its_end_leaves_the_wheel_to_the_view_around_it
+
+@test
+private the_glide_that_reached_the_end_goes_no_further_until_the_wheel_rests()
+    val offset = signal(200)
+    val said = signal("")
+    val v = told(said, rows(offset), true)
+    var c = over()
+
+    for _ in 0..<60
+        frame(&c, v, 0.0, -30.0)
+
+    // Turns under a point keep the glide going, as does one after a frame that was long to draw, and one
+    // after a sleep shorter than a rest.
+    for _ in 0..<60
+        frame(&c, v, 0.0, -0.01)
+
+    frame(&c, v, 0.0, -30.0, dt = 2.0)
+    frame(&c, v, 0.0, -30.0, rested = 0.2)
+    frame(&c, v, 0.0, -30.0, rested = 0.2)
+    assert_eq(said.read(), "")
+
+    // A loop that slept until the next flick says so.
+    frame(&c, v, 0.0, -30.0, rested = 0.5)
+    frame(&c, v, 0.0, -5.0)
+    assert_eq(said.read(), "0,-30 0,-5 ")
+end the_glide_that_reached_the_end_goes_no_further_until_the_wheel_rests
+
+@test
+private once_is_one_step_a_flick()
+    val said = signal("")
+    val offset = signal(0)
+
+    // A page that fits, and then one that does not: neither hears the rest of the flick that turned to it.
+    val short = told(said, scroll(text("x"), offset, 100), true, once = true)
+    val long = told(said, rows(offset), true, once = true)
+    var c = over()
+
+    for _ in 0..<30
+        frame(&c, short, 0.0, -30.4)
+
+    for _ in 0..<30
+        frame(&c, long, 0.0, -30.4)
+
+    assert_eq(said.read(), "0,-30 ")
+    assert_eq(offset.read(), 0)
+
+    // Nothing of the old flick, its fractions included, is in the next.
+    frame(&c, long, 0.0, -30.0, rested = 1.0)
+    assert_eq(offset.read(), 30)
+    assert_eq(said.read(), "0,-30 ")
+end once_is_one_step_a_flick
+
+@test
+private a_flick_across_is_not_a_page_turned()
+    val page = signal(3)
+    val offset = signal(220)
+    val v = scroll(spacer().frame(100, 320), offset, 100)
+        .on_wheel((dx, dy) -> dy != 0 && turned(page, if dy < 0 then 1 else -1), once = true)
+    var c = over()
+
+    frame(&c, v, 4.0, 0.0)
+    assert_eq(page.read(), 3)
+    frame(&c, v, 4.0, -9.0)
+    frame(&c, v, 4.0, -9.0)
+    assert_eq(page.read(), 4)
+    pause(&c, v, 0.4)
+    offset.set(0)
+    frame(&c, v, 0.0, 9.0)
+    assert_eq(page.read(), 3)
+end a_flick_across_is_not_a_page_turned
+
+private turned(page: &Signal[int], by: int) -> bool
+    page.set(page.read() + by)
+    true
+
+@test
+private without_once_every_turn_is_heard_and_a_refusal_spends_nothing()
+    val said = signal("")
+    var c = over()
+
+    for _ in 0..<3
+        frame(&c, told(said, spacer(), true), 0.0, -4.0)
+
+    for _ in 0..<2
+        frame(&c, told(said, spacer(), false, once = true), 0.0, -5.0)
+
+    assert_eq(said.read(), "0,-4 0,-4 0,-4 0,-5 0,-5 ")
+end without_once_every_turn_is_heard_and_a_refusal_spends_nothing
+
+@test
+private fractions_add_up_whoever_hears_them()
+    val said = signal("")
+    val offset = signal(0)
+    var c = over()
+
+    for _ in 0..<8
+        frame(&c, told(said, spacer(), true), 0.25, -0.25)
+
+    assert_eq(said.read(), "1,-1 1,-1 ")
+
+    // A turn refused gives back its whole points and leaves the fraction where it was.
+    val refused = scroll(told(said, spacer().frame(100, 400), false), offset, 100)
+
+    for _ in 0..<4
+        frame(&c, refused, 0.0, -1.5)
+
+    assert_eq(offset.read(), 6)
+end fractions_add_up_whoever_hears_them
+
+@test
+private a_turn_refused_goes_on_to_the_list_around()
+    val offset = signal(0)
+    val inside: &View = spacer().frame(100, 400).on_wheel((dx, dy) -> false)
+    var c = over()
+
+    frame(&c, scroll(inside, offset, 100), 0.0, -30.0)
+    assert_eq(offset.read(), 30)
+
+    // And one used does not.
+    frame(&c, scroll(spacer().frame(100, 400).on_wheel((dx, dy) -> true), offset, 100), 0.0, -30.0)
+    assert_eq(offset.read(), 30)
+end a_turn_refused_goes_on_to_the_list_around
+
+@test
+private what_a_list_left_and_one_view_refused_reaches_the_next_view_around()
+    val said = signal("")
+    val offset = signal(220)
+    val v = told(said, told(said, rows(offset), false), true)
+    var c = over()
+
+    frame(&c, v, 3.0, -30.0)
+    assert_eq(said.read(), "3,-30 3,-30 ")
+
+    // Nobody around: it is gone with the frame.
+    val alone = told(said, rows(offset), false)
+
+    frame(&c, alone, 0.0, -7.0)
+    frame(&c, alone, 0.0, 0.0)
+    assert_eq(said.read(), "3,-30 3,-30 0,-7 ")
+end what_a_list_left_and_one_view_refused_reaches_the_next_view_around
+
+@test
+private a_list_leaves_the_way_it_does_not_move()
+    val offset = signal(0)
+    val said = signal("")
+    val v = told(said, rows(offset), true)
+    var c = over()
+
+    frame(&c, v, 5.0, -30.0)
+    assert_eq(offset.read(), 30)
+    frame(&c, v, -6.0, 0.0)
+    assert_eq(said.read(), "5,0 -6,0 ")
+
+    // Down to the end, and past it across alone.
+    frame(&c, v, 0.0, -900.0)
+    frame(&c, v, 2.0, -30.0)
+    assert_eq(said.read(), "5,0 -6,0 2,0 ")
+end a_list_leaves_the_way_it_does_not_move
+
+@test
+private a_list_in_a_list_leaves_nothing_while_the_outer_one_can_move()
+    val inner = signal(220)
+    val outer = signal(0)
+    val said = signal("")
+    val v = told(said, scroll(column([rows(inner), spacer().frame(100, 200)], 0), outer, 100), true)
+    var c = over()
+
+    // As before `on_wheel`, the outer list does not take over from the inner one, and it is not at its end.
+    frame(&c, v, 0.0, -30.0)
+    assert_eq(outer.read(), 0)
+    assert_eq(said.read(), "")
+
+    // At the top of both, up is past the end of both.
+    inner.set(0)
+    pause(&c, v, 0.4)
+    frame(&c, v, 0.0, 30.0)
+    assert_eq(said.read(), "0,30 ")
+
+    // The inner list moves alone, and says nothing.
+    frame(&c, v, 0.0, -30.0)
+    assert_eq(inner.read(), 30)
+    assert_eq(outer.read(), 0)
+    assert_eq(said.read(), "0,30 ")
+end a_list_in_a_list_leaves_nothing_while_the_outer_one_can_move
+
+@test
+private the_wheel_is_heard_only_where_the_view_shows()
+    val said = signal("")
+    var c = over()
+
+    // Not under the pointer, which is at (40, 50).
+    frame(&c, column([told(said, spacer().frame(100, 40), true)], 0), 0.0, -30.0)
+
+    // Under it, but cut off by the window of a list that the pointer is below.
+    frame(&c, scroll(told(said, spacer().frame(100, 400), true), signal(0), 40), 0.0, -30.0)
+    assert_eq(said.read(), "")
+
+    // What a list left is not for a view beside it.
+    frame(&c, column([rows(signal(220)), told(said, spacer().frame(100, 5), true)], 0), 0.0, -30.0)
+    assert_eq(said.read(), "")
+end the_wheel_is_heard_only_where_the_view_shows
+
+@test
+private a_scaled_view_hears_the_turn_as_it_was_turned()
+    val said = signal("")
+    var c = over()
+
+    // At two, 40 by 30 lands on (10, 20) to (90, 80); at a half, on (10, 20) to (30, 35).
+    frame(&c, Scaled(told(said, spacer(), true), 2.0), 1.0, -30.0)
+    frame(&c, Scaled(told(said, spacer(), true), 0.5), 0.0, -30.0)
+    assert_eq(said.read(), "1,-30 ")
+
+    // And a list at its end inside one.
+    frame(&c, told(said, Scaled(scroll(spacer().frame(40, 50), signal(20), 30), 2.0), true), 0.0, -7.0)
+    assert_eq(said.read(), "1,-30 0,-7 ")
+end a_scaled_view_hears_the_turn_as_it_was_turned
+
+@test
+private a_snapshot_hears_no_wheel()
+    val said = signal("")
+    val v = told(said, text("x"), true).on_tap_at(at -> said.set("tapped"), id = 1)
+    var c = over()
+
+    c.spin(0.0, -30.0)
+
+    val shot = snapshot(v, &c, WINDOW)
+
+    assert_eq(said.read(), "")
+    render(v, &c, WINDOW)
+    assert_eq(said.read(), "0,-30 ")
+end a_snapshot_hears_no_wheel
+
+// Where each press of a view given `on_tap_at` was.
+private spotted(said: &Signal[string], v: &View, id: int = NOBODY) -> &View = v.on_tap_at(at ->
+    said.set(said.read() + (at match
+        Some((x, y)) -> s"${x},${y} "
+        None -> "key ")), id = id)
+
+@test
+private a_tap_says_where_and_a_key_says_nowhere()
+    val said = signal("")
+    val v = scroll(spotted(said, spacer().frame(100, 400), id = 1), signal(150), 100).pad(left = 10)
+    var c = recorder()
+
+    render(v, &c, Rect(0, 0, 110, 100))
+    c.point(30, 20, true)
+    c.release(30, 20)
+    c.take_focus(1)
+    c.key(Press(Key.Enter, false, false, false, false))
+    render(v, &c, Rect(0, 0, 110, 100))
+    assert_eq(said.read(), "20,170 key ")
+end a_tap_says_where_and_a_key_says_nowhere
+
+@test
+private a_tap_is_where_the_press_was_and_not_the_release()
+    val said = signal("")
+    val offset = signal(0)
+    val v = scroll(spotted(said, spacer().frame(100, 400)), offset, 100)
+    var c = recorder()
+
+    render(v, &c, WINDOW)
+    c.point(30, 20, true)
+    c.release(35, 26)
+    assert_eq(said.read(), "30,20 ")
+
+    // The list moved while the button was down, so what is under the press by then is what was pressed.
+    c.point(30, 20, true)
+    offset.set(50)
+    c.taps.reset()
+    render(v, &c, WINDOW)
+    c.release(30, 20)
+    assert_eq(said.read(), "30,20 30,70 ")
+
+    // A press that became the list's drag is no tap.
+    c.point(30, 60, true)
+    c.taps.reset()
+    c.point(30, 30, true)
+    render(v, &c, WINDOW)
+    c.release(30, 30)
+    assert_eq(offset.read(), 80)
+    assert_eq(said.read(), "30,20 30,70 ")
+end a_tap_is_where_the_press_was_and_not_the_release
+
+@test
+private a_tap_in_a_scaled_view_is_in_its_own_points()
+    val said = signal("")
+    var c = recorder()
+
+    // The inner view begins 5 points in: at two, on (20, 30).
+    render(Scaled(spotted(said, spacer()).padding(5), 2.0), &c, WINDOW)
+    c.point(41, 33, true)
+    c.release(41, 33)
+    assert_eq(said.read(), "10,1 ")
+end a_tap_in_a_scaled_view_is_in_its_own_points
+
+private some_face() -> &plutovg.Font
+    val found = ["/System/Library/Fonts/Supplemental/Arial.ttf",
+                 "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]
+    var face: Option[&plutovg.Font] = None
+
+    for i in 0..<found.len
+        if face.is_none() then face = plutovg.font(found[i])
+
+    assert(face.is_some(), "a face to measure with")
+    face.unwrap()
+end some_face
+
+// Two pixels to a point is the backend's own matrix, which the pointer and the wheel never go through.
+@test
+private at_two_pixels_a_point_the_backend_answers_in_points()
+    for k in 1..<3
+        val surf = plutovg.surface(100 * k, 100 * k).unwrap()
+        var c = pluto_canvas(plutovg.canvas(surf).unwrap(), some_face(), 15.0)
+        val said = signal("")
+        val v = told(said, scroll(spotted(said, spacer().frame(100, 400)), signal(300), 100), true, once = true)
+
+        c.vg.scale(f32(k), f32(k))
+        c.point(40, 50, false)
+        c.spin(0.0, -30.0)
+        c.tick(STEP)
+        render(v, &c, WINDOW)
+        c.spin(0.0, -30.0)
+        c.tick(STEP)
+        render(v, &c, WINDOW)
+        c.point(30, 20, true)
+        c.release(30, 20)
+        assert_eq(said.read(), "0,-30 30,320 ", s"at ${k}")
+end at_two_pixels_a_point_the_backend_answers_in_points

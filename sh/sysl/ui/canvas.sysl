@@ -626,6 +626,29 @@ trait Canvas
     @keeps(f)
     hit(*self, r: Rect, f: &Fn() -> unit)
 
+    // `hit`, for a view that asks where: `f` is told where the press was, from `r`'s own corner. The default
+    // is a canvas with no pointer, which never calls it.
+    @keeps(f)
+    hit_at(*self, r: Rect, f: &Fn(int, int) -> unit) = ()
+
+    // The wheel a list under the pointer had no use for this frame, being at its end already, if the pointer
+    // is over `r` -- and taking it, as `wheel` does. **Apart from `wheel`, so that a list around that one goes
+    // on hearing nothing.**
+    wheel_left(*self, r: Rect) -> (int, int) = (0, 0)
+
+    // Leave what `wheel` or `wheel_left` answered for `wheel_left`. Up and down it is not heard while
+    // `keep_wheel` holds.
+    leave_wheel(*self, dx: int, dy: int) = ()
+
+    // Put back what `wheel` answered, for a list around the view that asked.
+    unwheel(*self, dx: int, dy: int) = ()
+
+    // A list moved by the wheel: until the wheel has rested, what is left at its end is left to nobody.
+    keep_wheel(*self) = ()
+
+    // Nothing hears the wheel again until it has rested.
+    spend_wheel(*self) = ()
+
     // The snapshot being taken, if this paint is one.
     //
     // **`None` from the trait's own body is the whole of what a normal frame pays**: a control asks as
@@ -791,6 +814,7 @@ struct Recorder
     tick(*self, dt: real, rested: real = 0.0)
         self.anim.tick(dt)
         self.tips.tick(dt + rested)
+        self.hold.tick(dt, rested)
 
     // When the picture will next change by itself, as `PlutoCanvas.due` answers it.
     due(*self) -> Option[real] = due_of(&self.anim, &self.tips, &self.board)
@@ -1008,6 +1032,25 @@ impl Canvas for Recorder
         val shown = self.clips.shows(Rect(self.px, self.py, 1, 1))
 
         if shown && self.covers.clear(self.px, self.py) then self.hold.turned(self.placed(r)) else (0, 0)
+
+    override wheel_left(*self, r: Rect) -> (int, int)
+        val shown = self.clips.shows(Rect(self.px, self.py, 1, 1))
+
+        if shown && self.covers.clear(self.px, self.py) then self.hold.left(self.placed(r)) else (0, 0)
+
+    override leave_wheel(*self, dx: int, dy: int) = self.hold.leave(dx, dy)
+
+    override unwheel(*self, dx: int, dy: int) = self.hold.unspin(dx, dy)
+
+    override keep_wheel(*self) = self.hold.kept = true
+
+    override spend_wheel(*self) = self.hold.spent = true
+
+    override hit_at(*self, r: Rect, f: &Fn(int, int) -> unit)
+        val at = self.placed(r)
+
+        self.ops.push(s"hit ${at.x},${at.y} ${at.w}x${at.h}")
+        self.taps.add_at(r, self.xforms.now(), f)
 
     override held(*self, b: PointerButton) -> bool =
         if b == PointerButton.Primary then self.down else self.chord.held(b)

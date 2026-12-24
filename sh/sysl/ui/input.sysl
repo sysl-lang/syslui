@@ -22,8 +22,23 @@ import sysl.math.Signed
 // One interactive rectangle and what it does.
 struct Hit
     r: Rect
-    action: &Fn() -> unit
+    action: HitAction
+
+    // The press was at `(x, y)`, outside every transform.
+    struck(self, x: int, y: int) = self.action match
+        Plain(f) -> f()
+        Placed(f, t, own) ->
+            val (vx, vy) = t.back(x, y)
+
+            f(vx - own.x, vy - own.y)
 end Hit
+
+// What a press does, or what it does told where it was from the corner of `own`, the rectangle as the view
+// has it under the transform it was painted in. **The two are kept rather than closed over**, which would
+// allocate for every region of every frame.
+enum HitAction
+    Plain(f: &Fn() -> unit)
+    Placed(f: &Fn(int, int) -> unit, t: Transform, own: Rect)
 
 // The interactive regions of one frame, in paint order.
 struct Hits
@@ -35,7 +50,11 @@ struct Hits
         self.items = buf()
 
     add(*self, r: Rect, action: &Fn() -> unit)
-        self.items.push(Hit(r, action))
+        self.items.push(Hit(r, HitAction.Plain(action)))
+
+    // `own` is the view's rectangle and `t` the transform it is painted in, where `add` takes where it lands.
+    add_at(*self, own: Rect, t: Transform, action: &Fn(int, int) -> unit)
+        self.items.push(Hit(t.rect(own), HitAction.Placed(action, t, own)))
 
     // Call the topmost region holding this point, and say whether there was one.
     //
@@ -49,7 +68,7 @@ struct Hits
             i -= 1
 
             if v[i].r.holds(x, y)
-                (v[i].action)()
+                v[i].struck(x, y)
 
                 return true
 
@@ -72,7 +91,7 @@ struct Hits
             if v[i].r.holds(bx, by)
                 if !v[i].r.holds(x, y) then return false
 
-                (v[i].action)()
+                v[i].struck(bx, by)
 
                 return true
 
@@ -139,6 +158,19 @@ struct Grab
     // press. A drag that must be measured from where the thing it moves *started* has nowhere else
     // to remember that, the tree being stateless.
     anchor: int
+
+    // The wheel's travel a list took and could not use, being at its end.
+    left_x: int = 0
+    left_y: int = 0
+
+    // Whether a list has moved by the turning going on now, and whether all of it was given to one view.
+    // Both last until the wheel has rested. See `tick`.
+    kept: bool = false
+    spent: bool = false
+
+    // Whether the wheel has turned since the last `tick`, and how long it has been at rest.
+    spun: bool = false
+    still: real = 0.0
 
     // Told by the frame loop, through the canvas's `point`, once a frame.
     //
@@ -225,6 +257,34 @@ struct Grab
     spin(*self, dx: real, dy: real)
         self.wheel_x += dx
         self.wheel_y += dy
+        self.spun = true
+    end spin
+
+    // Put back what `turned` answered.
+    unspin(*self, dx: int, dy: int)
+        self.wheel_x += real(dx)
+        self.wheel_y += real(dy)
+
+    // A frame of `dt` seconds after `rested` asleep, told once the frame's turns are in.
+    //
+    // **Turns less than `WHEEL_REST` apart are one gesture**, and that is all there is to go by: a window
+    // system says how far, not whether a finger is on the trackpad, so a glide after the fingers lift is told
+    // from a new flick only by the pause before it. **A frame that brought turns counts only its sleep as
+    // rest**, since a frame that was long to draw leaves a glide waiting in the queue.
+    tick(*self, dt: real, rested: real)
+        self.still += rested
+
+        if self.spun
+            if self.still >= WHEEL_REST
+                self.kept = false
+                self.spent = false
+
+            self.still = 0.0
+        else
+            self.still += dt
+
+        self.spun = false
+    end tick
 
     // The whole points the wheel has turned, if the pointer is inside `r` -- taking them, so that
     // whatever asks after this gets nothing.
@@ -232,7 +292,7 @@ struct Grab
     // **The fraction stays behind**, because a trackpad reports a slow glide as a run of deltas
     // well under a point each, and rounding every one away would be a glide that never moves.
     turned(*self, r: Rect) -> (int, int)
-        if !r.holds(self.x, self.y) then return (0, 0)
+        if self.spent || !r.holds(self.x, self.y) then return (0, 0)
 
         val whole = (int(self.wheel_x), int(self.wheel_y))
 
@@ -244,9 +304,35 @@ struct Grab
     // The frame is over: the turn nothing was under the pointer to take is gone, and only the
     // fraction a glide is building up survives.
     settle(*self)
-        self.wheel_x -= real(int(self.wheel_x))
-        self.wheel_y -= real(int(self.wheel_y))
+        self.wheel_x = if self.spent then 0.0 else self.wheel_x - real(int(self.wheel_x))
+        self.wheel_y = if self.spent then 0.0 else self.wheel_y - real(int(self.wheel_y))
+        self.left_x = 0
+        self.left_y = 0
+    end settle
+
+    // The turn a list at its end left, if the pointer is inside `r`, taking it.
+    left(*self, r: Rect) -> (int, int)
+        if !r.holds(self.x, self.y) then return (0, 0)
+
+        val rest = (self.left_x, self.left_y)
+
+        self.left_x = 0
+        self.left_y = 0
+        rest
+    end left
+
+    // **Down or up, only of a gesture that has moved no list**: what is left of a glide that brought one to
+    // its end is not a wish to go past it. A list never moves across, so that way is always left.
+    leave(*self, dx: int, dy: int)
+        self.left_x += dx
+
+        if !self.kept then self.left_y += dy
+    end leave
 end Grab
+
+// How long the wheel rests before the next turn begins something new, in seconds: longer than between two
+// events of a glide or two notches of a wheel being rolled, shorter than a person's pause.
+private const WHEEL_REST: real = 0.3
 
 grabbing() -> Grab = Grab(-1, -1, false, false, Rect(0, 0, 0, 0), 0, -1, -1, false, 0, 0, 0.0, 0.0, 0, 0)
 
