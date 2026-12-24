@@ -890,7 +890,9 @@ button("Save", save, id = 4)
 ```
 
 Space and Enter press the one that has the keyboard, once for each time the key goes down, and it looks
-pressed while the key is held. A ring says which it is: the border a focused field has. In a `radio_group`
+pressed while the key is held. A ring says which it is, in `t.ring()`, the theme's
+primary as light as an outlined button's label: on the edge of a filled or a soft button, and just outside
+anything else. In a `radio_group`
 the arrows choose, wrapping round, and the whole group is one place to the keyboard; a `radio` on its own
 does not know its siblings, so each has its own `id` and the arrows do nothing. `on_change` is called for a
 key as for a tap.

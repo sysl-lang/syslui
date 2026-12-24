@@ -169,9 +169,11 @@ button_with(content: &View, on_tap: &Fn() -> unit, role: Role = Role.Primary,
             id: int = NOBODY) -> &View =
     val named: &View = if label.len > 0 then Labelled(content, label) else content
 
+    val lined = variant == Variant.Outline || variant == Variant.Dashed
+
     if enabled then
         Tappable(reactive((i, t) -> button_face(t, named, i, t.color(role), variant, t.label_lift)), on_tap, "button",
-                 false, id, true)
+                 false, id, !lined, lined = lined)
     else DisabledButton(named, role, variant)
 end button_with
 

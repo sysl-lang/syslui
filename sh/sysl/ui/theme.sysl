@@ -253,6 +253,11 @@ struct Theme derives Eq
             Success -> self.success
             Warning -> self.warning
             Error -> self.error
+
+    // The colour of the ring round a control that has the keyboard: `primary`, lifted by `label_lift` as an
+    // outlined button's label is. **For the label's reason**: a primary right for a filled ground is too
+    // near a dark theme's own ground to be found on it as a line.
+    ring(self) -> u32 = lighten(self.primary, self.label_lift)
 end Theme
 
 // The theme everything is drawn in until something says otherwise.

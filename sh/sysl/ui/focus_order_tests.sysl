@@ -38,12 +38,12 @@ private previous(v: &View, c: *Recorder) -> int
     c.focus_previous()
     framed(v, c)
 
-// What a frame draws for the focus: the ring in the theme's primary, two points wide.
+// What a frame draws for the focus: the ring in the theme's colour for it, two points wide.
 private rings(c: *Recorder) -> int
     var n = 0
 
     for op in c.ops.view()
-        if op.starts_with("stroke") && op.contains(" w2") && op.contains(hex_of(dark().primary)) then n += 1
+        if op.starts_with("stroke") && op.contains(" w2") && op.contains(hex_of(dark().ring())) then n += 1
 
     n
 end rings
@@ -620,6 +620,58 @@ private a_change_that_moves_the_keyboard_spends_the_keys()
         assert_eq(t.read(), "", s"from $id")
 end a_change_that_moves_the_keyboard_spends_the_keys
 
+// ### The ring
+
+// The strokes a focused button of `v` adds to those it has without the keyboard, as the recorder writes them.
+private ring_of(v: Variant) -> string
+    val b = button("go", () -> (), variant = v, id = 1)
+    var c = recorder()
+
+    framed(b, &c)
+
+    val rest = c.dump()
+
+    c.take_focus(1)
+    framed(b, &c)
+
+    val lit = c.dump()
+
+    assert(lit.starts_with(rest), "what the button draws of itself is as it was")
+    lit[rest.len..<lit.len]
+end ring_of
+
+private stroked(r: Rect, color: u32, width: int, radius: int) -> string
+    var c = recorder()
+
+    c.stroke(r, color, width, radius)
+    c.dump()
+
+@test
+private a_button_with_a_ground_wears_the_ring_on_its_edge()
+    val t = dark()
+
+    for v in [Variant.Filled, Variant.Soft]
+        assert_eq(ring_of(v), stroked(grown(PAGE, -2), t.ground, 1, t.radius - 2) + stroked(PAGE, t.ring(), 2, t.radius))
+end a_button_with_a_ground_wears_the_ring_on_its_edge
+
+@test
+private a_button_that_is_an_outline_keeps_it_and_wears_the_ring_outside()
+    val t = dark()
+
+    for v in [Variant.Outline, Variant.Dashed]
+        assert_eq(ring_of(v), stroked(grown(PAGE, 3), t.ring(), 2, t.radius + 3))
+end a_button_that_is_an_outline_keeps_it_and_wears_the_ring_outside
+
+@test
+private a_ring_round_a_sharp_corner_is_sharp()
+    val sharp: &Fn(Theme) -> Theme = t -> t with { radius = 0 }
+    var c = recorder()
+
+    c.take_focus(1)
+    framed(button("go", () -> (), variant = Variant.Outline, id = 1).restyle(sharp), &c)
+    assert(c.dump().contains(stroked(grown(PAGE, 3), dark().ring(), 2, 0)), c.dump())
+end a_ring_round_a_sharp_corner_is_sharp
+
 // ### A radio group
 
 @test
@@ -632,7 +684,7 @@ private a_group_is_one_stop_and_the_arrows_choose()
     framed(v, &c)
     next(v, &c)
     assert_eq(next(v, &c), 2)
-    assert_eq(rings(&c), 2, "the chosen dot's own edge, and the ring round its option")
+    assert_eq(rings(&c), 1, "round the chosen option")
 
     val first = c.dump()
 
@@ -641,7 +693,7 @@ private a_group_is_one_stop_and_the_arrows_choose()
     assert_eq(at.read(), 2)
     assert_eq(c.focus(), 2)
     framed(v, &c)
-    assert_eq(rings(&c), 2, "the ring went with it")
+    assert_eq(rings(&c), 1, "the ring went with it")
     assert(c.dump() != first)
     c.key(press(Key.Right))
     framed(v, &c)

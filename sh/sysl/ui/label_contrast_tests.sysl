@@ -125,3 +125,26 @@ private a_hovered_outline_label_is_lifted_on_top_of_the_hover()
     assert(over.dump().contains(s"stroke 0,0 100x28 #${lighten(t.primary, t.hover_lift)} w1 r6\n"),
            s"and the outline is the hover alone:\n${over.dump()}")
 end a_hovered_outline_label_is_lifted_on_top_of_the_hover
+
+// ## The ring round what has the keyboard
+
+// **What WCAG asks of a line that has to be found**, on the window's ground and on a panel, and on a soft
+// button's ground, whose edge it is drawn on.
+@test
+private the_focus_ring_stands_out_on_both_themes()
+    for t in [light(), dark()]
+        assert(contrast(t.ring(), t.ground) >= 3.0, s"on the ground: ${contrast(t.ring(), t.ground)}")
+        assert(contrast(t.ring(), t.panel) >= 3.0, s"on a panel: ${contrast(t.ring(), t.panel)}")
+
+        val soft = mix(t.ground, t.primary, t.soft)
+
+        assert(contrast(t.ring(), soft) >= 3.0, s"on a soft button: ${contrast(t.ring(), soft)}")
+end the_focus_ring_stands_out_on_both_themes
+
+@test
+private the_ring_is_the_colour_of_an_outlined_label()
+    for t in [light(), dark()]
+        assert(painted(button("hi", () -> (), variant = Variant.Outline).restyle(x -> t)).contains(s"ink #${t.ring()}\n"))
+
+    assert_eq(light().ring(), light().primary, "a light theme lifts nothing")
+end the_ring_is_the_colour_of_an_outlined_label

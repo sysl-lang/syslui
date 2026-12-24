@@ -1,0 +1,96 @@
+module sh.sysl.ui
+@tests
+
+import sysl.buf.{Buf, buf}
+
+private val WINDOW: Rect = Rect(0, 0, 400, 400)
+
+private drawn(v: &View, c: *Recorder) -> string
+    c.ops = buf()
+    render(v, c, WINDOW)
+    c.dump()
+
+// A key down and up again between two frames.
+@test
+private a_quick_key_leaves_nothing_pressed()
+    val n = signal(0)
+    val v = button("go", () -> n.set(n.read() + 1), id = 1)
+    var c = recorder()
+
+    drawn(v, &c)
+    c.take_focus(1)
+    c.key_up(Key.Tab)
+
+    val rest = drawn(v, &c)
+
+    c.key(typed(" "))
+    c.key_up(Key.Typed(" "))
+    drawn(v, &c)
+    drawn(v, &c)
+    assert_eq(n.read(), 1)
+    assert_eq(drawn(v, &c), rest, "still looks pressed")
+end a_quick_key_leaves_nothing_pressed
+
+// The program gives the keyboard to 9 after a move that is waiting for the next frame.
+@test
+private a_focus_after_a_waiting_move_is_the_last_word()
+    val at = signal(0)
+    var kids: Buf[&View] = buf()
+
+    for i in 1..20
+        kids.push(button(s"b$i", () -> (), id = i))
+
+    val v = scroll(column(kids.view()), at, 60)
+    var c = recorder()
+
+    drawn(v, &c)
+    c.take_focus(1)
+    drawn(v, &c)
+
+    var last = 1
+
+    while c.board.stops.wanted == 0 && last < 20
+        last = c.focus()
+        c.focus_next()
+
+    assert(c.board.stops.wanted != 0, "a move waits")
+    c.take_focus(9)
+    drawn(v, &c)
+    assert_eq(c.focus(), 9)
+end a_focus_after_a_waiting_move_is_the_last_word
+
+// ## Typed into, or pressed
+
+@test
+private a_frame_loop_can_tell_a_control_from_a_text()
+    val n = signal(0)
+    val v = column([button("go", () -> (), id = 1), text_field(signal(""), 2), slider(n, 0, 10, 100, id = 3),
+                    code_editor(document(""), 4)])
+    var c = recorder()
+
+    drawn(v, &c)
+    assert(!c.board.on_control(), "nobody")
+
+    for (id, control) in [(1, true), (2, false), (3, true), (4, false), (9, false)]
+        c.take_focus(id)
+        drawn(v, &c)
+        assert(c.board.on_control() == control, s"$id")
+end a_frame_loop_can_tell_a_control_from_a_text
+
+@test
+private a_control_scrolled_out_of_sight_is_still_one()
+    val at = signal(0)
+    var kids: Buf[&View] = buf()
+
+    for i in 1..20
+        kids.push(button(s"b$i", () -> (), id = i))
+
+    val v = scroll(column(kids.view()), at, 60)
+    var c = recorder()
+
+    c.take_focus(1)
+    drawn(v, &c)
+    at.set(200)
+    drawn(v, &c)
+    assert(c.board.on_control())
+end a_control_scrolled_out_of_sight_is_still_one
