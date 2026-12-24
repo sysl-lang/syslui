@@ -546,6 +546,46 @@ trait Canvas
     draw_native_image(*self, x: int, y: int, img: &Image) =
         self.draw_image(Rect(x,y,img.width(),img.height()),img,0)
 
+    // How many of an image's pixels `draw_native_part` has room for in `r`: outside every push, the
+    // device pixels `r` covers.
+    //
+    // The default counts them by `pixel_scale`. A backend that moves the edges of `r` to whole device
+    // pixels counts between the edges it moved.
+    native_size(*self, r: Rect) -> Size
+        val k = self.pixel_scale()
+
+        Size(whole_pixels(real(r.w) * k), whole_pixels(real(r.h) * k))
+    end native_size
+
+    // Put the part of an image that begins at its pixel `(x, y)` into `r`, each source pixel on device
+    // pixels as `draw_native_image` has them, and nothing outside `r`. An offset may be negative or
+    // beyond the image, and `r` is left alone where the image does not reach.
+    //
+    // **A member of its own rather than a `clip` and a `draw_native_image`**, because neither can say
+    // it exactly: an anchor in points cannot name the odd pixels of a dense display, and a clip in
+    // points cuts through the middle of a pixel at a density of one and a half, which blends the
+    // image's edge into what is behind it. The default is those two, exact at a density of one and
+    // for any `r` whose edges are on whole device pixels.
+    draw_native_part(*self, r: Rect, x: int, y: int, img: &Image)
+        val room = self.native_size(r)
+
+        if room.w <= 0 || room.h <= 0 || x >= img.width() || y >= img.height() || x <= -room.w || y <= -room.h
+            return
+
+        val k = self.pixel_scale()
+
+        self.clip(r)
+
+        if k == 1.0
+            self.draw_native_image(r.x - x, r.y - y, img)
+        else
+            self.push_transform(1.0, -(real(x) / k), -(real(y) / k))
+            self.draw_native_image(r.x, r.y, img)
+            self.pop_transform()
+
+        self.unclip()
+    end draw_native_part
+
     // Trace `steps`, given in a square box `view` wide, into `r`, then fill it in `fill` and stroke it
     // `stroke.1` points wide in `stroke.0`, round-joined and round-capped -- either, both, or neither.
     //

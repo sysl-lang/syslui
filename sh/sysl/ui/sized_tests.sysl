@@ -1,0 +1,228 @@
+module sh.sysl.ui
+@tests
+
+import sysl.buf.{Buf, buf}
+
+// ## A view built from the room it is given
+
+// The room as words, which is what most of these read back.
+private told() -> &View = sized((w, h) -> text(s"${w}x${h}"))
+
+private drawn(v: &View, at: Rect) -> string
+    var c = recorder()
+
+    render(v, &c, at)
+    c.dump()
+end drawn
+
+private framed_by(v: &View, c: *Recorder)
+    c.ops = buf()
+    c.taps.reset()
+    render(v, c, Rect(0, 0, 100, 100))
+end framed_by
+
+@test
+private the_body_is_given_the_room_it_is_painted_in()
+    assert(drawn(told(), Rect(5, 6, 70, 40)).contains("text 5,") && drawn(told(), Rect(5, 6, 70, 40)).contains("'70x40'"), "in its place")
+    assert(drawn(told().padding(3), Rect(0, 0, 70, 40)).contains("'64x34'"), "less the padding")
+    assert(drawn(told().frame(20, 10), Rect(0, 0, 20, 10)).contains("'20x10'"), "a frame's")
+end the_body_is_given_the_room_it_is_painted_in
+
+@test
+private beside_others_it_is_given_what_they_leave()
+    var c = recorder()
+    val h = c.text_size("a").h
+
+    assert(drawn(column([text("a"), told().flex(), text("b")]), Rect(0, 0, 90, 100)).contains(s"'90x${100 - 2 * h}'"))
+    assert(drawn(row([spacer().frame(30, 9), told().flex()]), Rect(0, 0, 90, 50)).contains("'60x50'"), "in a row")
+    assert(drawn(row([told().flex(), told().flex(2)]), Rect(0, 0, 90, 50)).contains("'60x50'"), "two shares")
+end beside_others_it_is_given_what_they_leave
+
+@test
+private one_inside_another_is_given_its_part()
+    val v = sized((w, h) -> column([row([told().frame(w / 2, h / 4)]), told().flex()]))
+
+    val got = drawn(v, Rect(0, 0, 80, 40))
+
+    assert(got.contains("'40x10'") && got.contains("'80x30'"), got)
+end one_inside_another_is_given_its_part
+
+@test
+private no_room_builds_nothing()
+    val built = signal(0)
+    val v = sized((w, h) ->
+        built.set(built.read() + 1)
+        text(s"${100 / w} ${100 / h}")
+    )
+    var c = recorder()
+
+    for r in [Rect(0, 0, 0, 10), Rect(0, 0, 10, 0), Rect(0, 0, -4, 10)]
+        v.paint(&c, r)
+
+    assert(v.measure(&c, Size(0, 1_000_000)) == Size(0, 0), "nor to be measured")
+    assert(told().measure(&c, Size(-5, 20)) == Size(0, 20), "and never less than none")
+    assert_eq(built.read(), 0)
+    assert_eq(c.dump(), "")
+end no_room_builds_nothing
+
+// ### Where the room has no end
+
+// A body twice as tall as it is wide.
+private tall() -> &View = sized((w, h) -> spacer().frame(w, 2 * w))
+
+@test
+private with_no_end_it_is_as_large_as_its_body()
+    var c = recorder()
+
+    assert(tall().measure(&c, Size(60, 1_000_000)) == Size(60, 120), "in a list")
+    assert(tall().padding(4).measure(&c, Size(60, 1_000_000)) == Size(60, 112), "padded, 52 wide")
+    assert(spaced().measure(&c, Size(1_000_000, 1_000_000)) == Size(30, 20), "in a popover")
+    assert(spaced().measure(&c, Size(1_000_000, 50)) == Size(30, 50), "across alone")
+end with_no_end_it_is_as_large_as_its_body
+
+private spaced() -> &View = sized((w, h) -> spacer().frame(30, 20))
+
+// The list knows how long it is, and what follows in it comes straight after.
+@test
+private in_a_scroll_the_list_ends_where_the_body_does()
+    val at = signal(0)
+    val v = scroll(column([tall(), text("after")]), at, 50)
+    var c = recorder()
+    val line = c.text_size("a").h
+
+    c.point(20, 20, false)
+    c.spin(0.0, -100_000.0)
+    render(v, &c, Rect(0, 0, 60, 50))
+    assert_eq(at.read(), 120 + line - 50, "wheeled to the end")
+    c.ops = buf()
+    render(v, &c, Rect(0, 0, 60, 50))
+    assert(c.dump().contains(s"text 0,${50 - line} "), c.dump())
+end in_a_scroll_the_list_ends_where_the_body_does
+
+// Painted in a height it had a say in, the column shares it out as it was measured, from frame to frame.
+@test
+private a_column_in_a_scroll_keeps_what_follows_it()
+    val v = column([text("a"), tall(), tall(), text("z")])
+    var c = recorder()
+    val line = c.text_size("a").h
+    val s = v.measure(&c, Size(40, 1_000_000))
+
+    assert_eq(s.h, 160 + 2 * line)
+
+    for i in 0..<2
+        c.ops = buf()
+        v.paint(&c, Rect(0, 0, 40, s.h))
+        assert(c.dump().contains(s"text 0,${s.h - line} "), c.dump())
+end a_column_in_a_scroll_keeps_what_follows_it
+
+// ### Input
+
+@test
+private the_keyboard_goes_through_it_in_drawing_order()
+    val v = column([button("a", () -> (), id = 1),
+                    sized((w, h) -> column([button("b", () -> (), id = 2), text_field(signal(""), 3)])).flex(),
+                    button("c", () -> (), id = 4)])
+    var c = recorder()
+
+    framed_by(v, &c)
+
+    for want in [1, 2, 3, 4, 1]
+        c.focus_next()
+        framed_by(v, &c)
+        assert_eq(c.focus(), want)
+
+    c.focus_previous()
+    c.focus_previous()
+    framed_by(v, &c)
+    assert_eq(c.focus(), 3, "and back")
+end the_keyboard_goes_through_it_in_drawing_order
+
+// A list built by the body, longer than its window: the keyboard reaches a row out of sight and the
+// list moves to it, through an offset the caller owns.
+@test
+private the_keyboard_scrolls_a_list_inside_it()
+    val at = signal(0)
+    val v = sized((w, h) ->
+        scroll(column([spacer().frame(10, 5), button("a", () -> (), id = 1), spacer().frame(10, 300),
+                       button("b", () -> (), id = 2)]), at, h))
+    var c = recorder()
+
+    framed_by(v, &c)
+
+    for want in [1, 2]
+        c.focus_next()
+        framed_by(v, &c)
+        framed_by(v, &c)
+        assert_eq(c.focus(), want)
+
+    assert(at.read() > 200, s"scrolled to it, ${at.read()}")
+end the_keyboard_scrolls_a_list_inside_it
+
+// A tap between two frames is given to what the last one drew, though its view is gone by then.
+@test
+private a_tap_and_the_wheel_reach_what_it_built()
+    val taps = signal(0)
+    val at = signal(0)
+    val v = sized((w, h) ->
+        scroll(column([spacer().frame(w, 20).on_tap(() -> taps.set(taps.read() + 1)), spacer().frame(w, 500)]), at, h))
+    var c = recorder()
+
+    framed_by(v, &c)
+    assert(c.taps.tap(10, 10), "on it")
+    assert_eq(taps.read(), 1)
+    assert(!c.taps.tap(10, 60), "and not below it")
+
+    c.point(10, 10, false)
+    c.spin(0.0, -30.0)
+    framed_by(v, &c)
+    assert_eq(at.read(), 30, "the wheel")
+end a_tap_and_the_wheel_reach_what_it_built
+
+// A slider made anew every frame is still the one being dragged.
+@test
+private a_drag_goes_on_from_frame_to_frame()
+    val n = signal(0)
+    val v = sized((w, h) -> slider(n, 0, 100, w))
+    var c = recorder()
+
+    c.point(10, 8, true)
+    framed_by(v, &c)
+
+    val first = n.read()
+
+    c.point(80, 60, true)
+    framed_by(v, &c)
+    assert(n.read() > first + 40, s"from ${first} to ${n.read()}, the pointer well below it")
+end a_drag_goes_on_from_frame_to_frame
+
+// An unchanged picture asks for no frame, and is in a snapshot under the body's own names.
+@test
+private it_writes_nothing_and_is_in_a_snapshot()
+    val v = sized((w, h) -> button("go", () -> ()).named("go").frame(w / 2, h))
+    var c = recorder()
+
+    framed_by(v, &c)
+
+    val before = writes()
+
+    framed_by(v, &c)
+    assert_eq(writes(), before)
+    assert(snapshot(v, &c, Rect(0, 0, 100, 100)).find("go").unwrap().rect == Rect(0, 0, 100, 100),
+           "a frame asks for a size and is painted in what it is given")
+end it_writes_nothing_and_is_in_a_snapshot
+
+// An overlay built by the body is raised and closed like any other.
+@test
+private a_popover_inside_it_opens_and_closes()
+    val open = signal(true)
+    val v = sized((w, h) -> text("anchor").popover(open, spaced_words()))
+    var c = recorder()
+
+    framed_by(v, &c)
+    assert(c.dump().contains("'inside'"), "open")
+    open.set(false)
+    framed_by(v, &c)
+    assert(!c.dump().contains("'inside'"), "closed")
+end a_popover_inside_it_opens_and_closes
+
+private spaced_words() -> &View = sized((w, h) -> text("inside"))

@@ -1,6 +1,7 @@
 module sh.sysl.ui
 
 import sh.sysl.plutovg
+import sysl.slices.copy_exact
 
 // A picture, and the three ways of putting one into a rectangle that is the wrong shape.
 //
@@ -35,6 +36,27 @@ struct Image
     height(&self) -> int = self.pixels.height()
 
     size(&self) -> Size = Size(self.pixels.width(), self.pixels.height())
+
+    // Copy new pixels over this image's own, laid out as `image_from_argb32` reads them and of this
+    // image's width and height. `false`, with nothing changed, where that function would answer `None`.
+    //
+    // For a program that draws the same page again and again: nothing is allocated, and every view of
+    // this image shows the new pixels the next time it is painted. **It does not ask for a frame**, so
+    // a program that is not already drawing one calls `invalidate()` after it.
+    replace_argb32(&self, bytes: []const u8, stride: int) -> bool
+        if !holds_argb32(bytes.len, self.width(), self.height(), stride) then return false
+
+        val to = self.pixels.data()
+        val step = usize(self.pixels.stride())
+        val row = usize(self.width()) * 4
+
+        for y in 0..<usize(self.height())
+            val from = y * usize(stride)
+
+            copy_exact(to[y * step..<y * step + row], bytes[from..<from + row])
+
+        true
+    end replace_argb32
 end Image
 
 // A picture read from a file: PNG, JPEG, BMP, PSD, TGA, GIF, HDR, PIC or PNM.
@@ -53,6 +75,52 @@ image_from_data(bytes: []const u8) -> Option[&Image] =
     plutovg.image_from_data(bytes) match
         Some(s) -> Some(Image(s))
         None -> None
+
+// The most pixels a surface may be across or down.
+private const MAX_SIDE: int = 32767
+
+// The most bytes of pixels a surface can be made with: PlutoVG counts them in a C `int`.
+private const MAX_BYTES: i64 = 2_147_483_647
+
+// Whether `len` bytes hold `height` rows of `width` pixels that begin `stride` bytes apart, in a size
+// a surface can have. **Every product here is of numbers already bounded**, and the stride, which is
+// not, is divided into rather than multiplied, so nothing a caller passes can overflow.
+private holds_argb32(len: usize, width: int, height: int, stride: int) -> bool
+    if width <= 0 || height <= 0 || width > MAX_SIDE || height > MAX_SIDE then return false
+
+    val row = i64(width) * 4
+
+    if i64(stride) < row || row * i64(height) > MAX_BYTES || len < usize(row) then return false
+
+    height == 1 || usize(stride) <= (len - usize(row)) / usize(height - 1)
+end holds_argb32
+
+// An image from pixels in memory: premultiplied ARGB32, `width` by `height`, each row beginning
+// `stride` bytes after the one above it.
+//
+// **The pixels are copied, once, into storage of the image's own**, so `bytes` may be changed or freed
+// as soon as this returns. The bytes between the end of a row and the next are not copied, and the
+// last row may come without them.
+//
+// **A pixel is a 32-bit number in the machine's own byte order**, alpha in the top eight bits, then
+// red, green and blue, each colour already multiplied by the alpha. On a little-endian machine, which
+// is every one this runs on, the bytes in memory are blue, green, red, alpha. **That is Cairo's
+// `CAIRO_FORMAT_ARGB32`**, so an image surface's data, width, height and stride go in as they are,
+// after `cairo_surface_flush`.
+//
+// `None` for a width or a height that is not positive or is over 32767, a stride shorter than a row,
+// fewer bytes than the rows need, two gigabytes of pixels or more, or no memory for the copy.
+image_from_argb32(bytes: []const u8, width: int, height: int, stride: int) -> Option[&Image]
+    if !holds_argb32(bytes.len, width, height, stride) then return None
+
+    plutovg.surface(width, height) match
+        Some(s) ->
+            val img: &Image = Image(s)
+
+            img.replace_argb32(bytes, stride)
+            Some(img)
+        None -> None
+end image_from_argb32
 
 // How a picture is put into a rectangle that is not its shape.
 //
@@ -109,6 +177,81 @@ image(img: &Image, fit: Fit = Fit.Contain, radius: int = 0) -> &View =
 // A picture at a size of the caller's choosing.
 image_sized(img: &Image, w: int, h: int, fit: Fit = Fit.Cover, radius: int = 0) -> &View =
     Picture(img, fit, Size(w, h), radius)
+
+// An image shown unscaled, one image pixel to one device pixel.
+struct NativePicture
+    img: &Image
+    x: int
+    y: int
+    room: Option[&Signal[Size]]
+
+impl View for NativePicture
+    // **No more than the room offered**, unlike `Picture`: nothing is resized by that, only cut, and
+    // what comes after it keeps its place.
+    measure(&self, c: *Canvas, avail: Size) -> Size
+        val k = c.pixel_scale()
+
+        Size(within(points(self.img.width(), k), avail.w), within(points(self.img.height(), k), avail.h))
+    end measure
+
+    paint(&self, c: *Canvas, r: Rect)
+        c.draw_native_part(r, self.x, self.y, self.img)
+
+        self.room match
+            Some(s) ->
+                // **A survey is not a frame**: it counts by the scale alone, and what it wrote here the
+                // next real frame would write back.
+                if c.survey().is_some() then return
+
+                val now = c.native_size(r)
+
+                // Guarded as every write from `paint` is, or each frame would ask for another.
+                if s.read() != now then s.set(now)
+            None -> ()
+    end paint
+end View
+
+// An image at one image pixel to one device pixel, whatever the display's density: a typeset page, a
+// screen dump, anything already drawn at the size it is to be seen.
+//
+//     val (x, y) = native_offset(page, room.read(), left.read(), top.read())
+//
+//     native_image(page, x, y, Some(room)).flex()
+//
+// **It lies on whole device pixels wherever layout puts it**, and so does the edge it is cut at, so no
+// pixel is blended with its neighbour at any `pixel_scale`. Its natural size is its pixel count over
+// the pixel scale, rounded up to a whole point. Offered less, it takes what it is offered and shows
+// that much.
+//
+// `x` and `y` are the image pixel at the top left of the room, in device pixels rather than points.
+// **They are taken as given**: a negative one leaves a gap before the image, one that leaves less than
+// a room's worth shows a gap after it, and one beyond the image shows nothing. `native_offset` keeps
+// them in range.
+//
+// `room` is told how many device pixels there are to show the image in, when it is painted and that
+// has changed. It starts as whatever the caller made it, `Size(0, 0)` say, and each view needs one of
+// its own.
+native_image(img: &Image, x: int = 0, y: int = 0, room: Option[&Signal[Size]] = None) -> &View =
+    NativePicture(img, x, y, room)
+
+// The offset nearest to `(x, y)` that leaves no gap a different one would fill: from 0 to however much
+// of the image the room cannot show, so 0 where all of it fits.
+native_offset(img: &Image, room: Size, x: int, y: int) -> (int, int) =
+    (kept(x, img.width() - room.w), kept(y, img.height() - room.h))
+
+private kept(v: int, most: int) -> int = if v < 0 || most <= 0 then 0 elif v > most then most else v
+
+private within(n: int, room: int) -> int = if room <= 0 then 0 elif n > room then room else n
+
+// How far a quotient may miss a whole number and still be it: the scale comes out of a matrix of
+// 32-bit floats, and 13 pixels at 1.3 are 10 points rather than 11.
+private const NEARLY: real = 0.001
+
+// The points that cover `n` device pixels at `k` pixels a point.
+private points(n: int, k: real) -> int = if k <= 0.0 then n else int((real(n) / k - NEARLY).ceil())
+
+// The whole pixels in a length of `v`.
+private[ui] whole_pixels(v: real) -> int = if v <= 0.0 then 0 else int((v + NEARLY).floor())
 
 // Where a picture of `of` goes inside `r`, under each of the three fits.
 //

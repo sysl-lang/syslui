@@ -4,7 +4,7 @@ A declarative retained user interface for sysl, for a machine with a heap.
 
 ```
 dependencies {
-  syslui { git = "github.com/sysl-lang/syslui", version = "0.3.2" }
+  syslui { git = "github.com/sysl-lang/syslui", version = "0.3.3" }
 }
 ```
 
@@ -717,6 +717,26 @@ so a short list leaves no hole under it. A flexible child is asked its size with
 so a filling scroll above a footer leaves the footer its room, and two filling scrolls split the space
 by weight. `scroll(child, offset, height)` keeps its height whatever the layout, as before.
 
+## A view built from its room: `sized` (since 0.3.3)
+
+```
+sized((w, h) -> if w < 200 then icons() else row([icons(), names()])).flex()
+```
+
+**The body is called while the frame is painted**, with the width and the height layout gave it in points,
+and what it answers is painted there. It takes all it is offered, so beside others it wants `.flex()` or a
+`.frame(w, h)`; with no room it is not called at all.
+
+**Its views are ordinary ones.** Nothing in the toolkit keeps a view between frames, so focus, Tab order,
+taps, drags, scrolling, overlays and a snapshot work in it as they do outside. What that asks is what any
+tree asks, and more often: the body runs every frame, so signals are made outside it and none is written in
+it.
+
+**In a `scroll` the height has no end, and in a popover neither side has.** There it is as large as what the
+body answers: the body is called with a number near a million to be measured, then with the room that came
+of it. A body that works its height out from `h` has no height there, so it goes by `w`. Use one such view in one place only: it
+remembers how large it was there.
+
 ## Selecting text
 
 **In a `selectable` run the toolkit selects and the application copies**; a field and an area do both
@@ -1040,6 +1060,38 @@ backend that is not plutovg reads the bytes and uploads them, exactly as `st7796
 **Corners are a parameter and not a feature**: a texture is cut to the shape it fills, so a rounded
 picture is a rounded rectangle path. The radius is divided by the scale before it is asked for, or a
 picture squeezed into a rectangle of another shape would come out with elliptical corners.
+
+### Pixels a program made itself, shown one to one (since 0.3.3)
+
+```
+val page = image_from_argb32(bytes, width, height, stride).unwrap()   // premultiplied ARGB32, copied
+page.replace_argb32(bytes, stride)                                    // the same size again, in place
+
+val room: &Signal[Size] = signal(Size(0, 0))
+val (x, y) = native_offset(page, room.read(), left.read(), top.read())
+
+native_image(page, x, y, Some(room)).flex()                           // one image pixel, one device pixel
+```
+
+**`image_from_argb32` copies the pixels once**, so the caller's bytes are free as soon as it returns. The
+layout is Cairo's `CAIRO_FORMAT_ARGB32` — a 32-bit number a pixel with alpha at the top, which in memory
+on a little-endian machine is blue, green, red, alpha — so an image surface's data, width, height and
+stride go in as they are, after `cairo_surface_flush`. Padding after a row is skipped. It answers `None`
+for a size that is not positive or is over 32767, a stride shorter than a row, too few bytes, or two
+gigabytes of pixels. `replace_argb32` answers `false` for the same reasons and then changes nothing; it
+asks for no frame, so call `invalidate()` after it when none is due.
+
+**`native_image` is never scaled and never blended.** It lies on whole device pixels wherever layout puts
+it and at any density, and so does the edge it is cut at. Its natural size is its pixel count over
+`Canvas.pixel_scale()`, and offered less it takes less, showing that much. `x` and `y` are the image pixel
+at the top left of the room, **in device pixels**, and are taken as given: a negative one leaves a gap
+before the image, one too far along a gap after it, and one beyond it shows nothing. `native_offset` keeps
+them in range, and `room` tells it how many device pixels there are; it is written when the view is
+painted, so give each view one of its own.
+
+**Inside a `scroll` the window is cut by the scroll's own clip**, which is in points: at a density of one
+and a half its edge may fall halfway across a pixel, as it does for everything else in the list. To move a
+page by device pixels, give it the room and change `y` instead.
 
 ## Drawings: charts and figures
 
@@ -1421,12 +1473,13 @@ catches it is a `sysl build-c` of something that uses the toolkit, which is what
 - `sh/sysl/ui/layout.sysl` — `Column` and `Row`, and the leftover a `Spacer` takes
 - `sh/sysl/ui/grid.sysl` — positioning by fractions of the width
 - `sh/sysl/ui/table.sysl` — a scrollable table, built entirely out of the files above it
+- `sh/sysl/ui/sized.sysl` — a view built while it is painted, from the room it is given
 - `sh/sysl/ui/tabs.sysl` — a tab bar, built entirely out of the files above it
 - `sh/sysl/ui/overlay.sysl` — `render`, popovers and modals: the second paint pass
 - `sh/sysl/ui/menu.sysl` — a menu bar and its dropdowns, built on the second paint pass
 - `sh/sysl/ui/atom.sysl` — application state a module declares, and values derived from it
 - `sh/sysl/ui/select.sysl` — selecting a run of text with the pointer
-- `sh/sysl/ui/image.sysl` — `Image`, the three fits, and the one drawing operation that is not a rectangle
+- `sh/sysl/ui/image.sysl` — `Image`, the three fits, an image shown one to one, and the one drawing operation that is not a rectangle
 - `sh/sysl/ui/icon.sysl` — `path()`, how it is painted, and `icon`, one glyph made of them
 - `sh/sysl/ui/drawing.sysl` — `drawing` and `note`: paths and text in a box of any shape
 - `sh/sysl/ui/key.sysl` — `Key`, `Press`, and the focus the canvas keeps
@@ -1452,4 +1505,7 @@ transform and snaps to an integer device pixel; the bitmap stays upright and
 unscaled, with existing clipping preserved. `Canvas.pixel_scale()` reports device
 pixels per horizontal layout unit so a view can reserve the appropriate space.
 This is useful for emulators and raster inspection; ordinary `draw_image` keeps
-its existing layout-scaled behavior.
+its existing layout-scaled behavior. `Canvas.draw_native_part(rect, x, y, image)`
+draws the part of an image that begins at its pixel `(x, y)`, cut to `rect` at whole
+device pixels, and `Canvas.native_size(rect)` is how many of its pixels fit there;
+`native_image` is the view of the two.

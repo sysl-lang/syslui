@@ -1,0 +1,543 @@
+module sh.sysl.ui
+
+import sh.sysl.plutovg
+import sysl.buf.{Buf, buf}
+import sysl.slices.as_ptr
+
+// ## Images from pixels in memory, and an image shown one pixel to one device pixel
+//
+// The drawing tests compare **every** pixel of the surface with what arithmetic of their own says it
+// should be, over an opaque ground no image pixel shares, so a blended edge, a shift of one and a
+// pixel outside the room all fail the same way.
+
+private const GROUND: u32 = 0xFF102030
+
+// ## Helpers
+
+private a_font() -> &plutovg.Font
+    val found = ["/System/Library/Fonts/Supplemental/Arial.ttf",
+                 "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]
+    var face: Option[&plutovg.Font] = None
+
+    for i in 0..<found.len
+        if face.is_none() then face = plutovg.font(found[i])
+
+    face.expect("a face to measure with")
+end a_font
+
+private argb(s: &plutovg.Surface, x: int, y: int) -> u32
+    val d = s.data()
+    val at = usize(y * s.stride() + x * 4)
+
+    u32(d[at]) | (u32(d[at + 1]) << 8) | (u32(d[at + 2]) << 16) | (u32(d[at + 3]) << 24)
+end argb
+
+// The pixel a made image has at `(x, y)`: opaque, and different at every place in it.
+private made(x: int, y: int) -> u32 = 0xFFC00000u32 | (u32(x) << 8) | u32(y)
+
+// `w` by `h` of them in rows `stride` bytes apart, with 0xEE in the padding.
+private made_bytes(w: int, h: int, stride: int) -> Buf[u8]
+    var b: Buf[u8] = buf()
+
+    for y in 0..<h
+        for x in 0..<stride
+            val v = made(x / 4, y)
+
+            b.push(if x < w * 4 then u8((v >> u32((x % 4) * 8)) & 0xFF) else 0xEE)
+
+    b
+end made_bytes
+
+private made_image(w: int, h: int) -> &Image =
+    image_from_argb32(made_bytes(w, h, w * 4).view(), w, h, w * 4).expect("an image")
+
+private a_ground(w: int, h: int) -> &plutovg.Surface
+    val s = plutovg.surface(w, h).unwrap()
+    val d = s.data()
+
+    for i in 0..<d.len
+        d[i] = u8((GROUND >> u32((i % 4) * 8)) & 0xFF)
+
+    s
+end a_ground
+
+private canvas_on(s: &plutovg.Surface, k: real) -> PlutoCanvas
+    val vg = plutovg.canvas(s).unwrap()
+
+    vg.scale(f32(k), f32(k))
+    pluto_canvas(vg, a_font(), 15.0)
+end canvas_on
+
+// Where a point lands in device pixels at the scale a matrix of `f32`s holds.
+private snapped(v: int, k: real) -> int = int((real(v) * real(f32(k))).round())
+
+// Every pixel of `s`: the image from its pixel `(ox, oy)` inside `[l, r) x [t, b)`, the ground elsewhere.
+private assert_shows(s: &plutovg.Surface, img: &Image, edges: (int, int, int, int), ox: int, oy: int, what: string)
+    val (l, t, r, b) = edges
+
+    for y in 0..<s.height()
+        for x in 0..<s.width()
+            val (ix, iy) = (x - l + ox, y - t + oy)
+            val inside = x >= l && x < r && y >= t && y < b && ix >= 0 && iy >= 0 &&
+                         ix < img.width() && iy < img.height()
+            val want = if inside then made(ix, iy) else GROUND
+
+            assert(argb(s, x, y) == want, s"${what}: at ${x},${y} got ${argb(s, x, y)}, not ${want}")
+end assert_shows
+
+// ## From memory
+
+// Every pixel comes back, translucent and transparent ones too, and none is multiplied again.
+@test
+private pixels_come_back_as_they_were_given()
+    val given = [0x80402010u32, 0x00000000u32, 0xFFFFFFFFu32, 0x01010101u32, 0xFF0000FFu32, 0x7F007F00u32]
+    var b: Buf[u8] = buf()
+
+    for v in given
+        for i in 0..<4
+            b.push(u8((v >> u32(i * 8)) & 0xFF))
+
+    val img = image_from_argb32(b.view(), 3, 2, 12).unwrap()
+
+    assert(img.size() == Size(3, 2), "its size")
+
+    for y in 0..<2
+        for x in 0..<3
+            assert(argb(img.pixels, x, y) == given[y * 3 + x], s"at ${x},${y}")
+end pixels_come_back_as_they_were_given
+
+// The bytes of a pixel in memory are blue, green, red, alpha, and the canvas draws them as those colours.
+@test
+private the_bytes_of_a_pixel_are_blue_green_red_alpha()
+    val img = image_from_argb32([0x10u8, 0x20u8, 0x30u8, 0xFFu8], 1, 1, 4).unwrap()
+    val s = a_ground(2, 1)
+    var c = canvas_on(s, 1.0)
+
+    assert(argb(img.pixels, 0, 0) == 0xFF302010u32, "as a number, alpha at the top")
+
+    c.draw_native_part(Rect(0, 0, 1, 1), 0, 0, img)
+    c.fill(Rect(1, 0, 1, 1), 0x302010u32)
+    assert(argb(s, 0, 0) == argb(s, 1, 0), "the same colour a fill of it is")
+end the_bytes_of_a_pixel_are_blue_green_red_alpha
+
+@test
+private padding_after_a_row_is_left_out()
+    for stride in [20, 21, 24, 64]
+        val img = image_from_argb32(made_bytes(5, 4, stride).view(), 5, 4, stride).unwrap()
+
+        for y in 0..<4
+            for x in 0..<5
+                assert(argb(img.pixels, x, y) == made(x, y), s"stride ${stride} at ${x},${y}")
+end padding_after_a_row_is_left_out
+
+// The last row may end where its pixels do; one byte fewer is too few.
+@test
+private the_last_row_needs_no_padding()
+    val b = made_bytes(5, 3, 32)
+    val need = 2 * 32 + 20
+
+    val img = image_from_argb32(b.view()[0..<need], 5, 3, 32).expect("exactly enough")
+
+    assert(argb(img.pixels, 4, 2) == made(4, 2), "the last pixel")
+    assert(image_from_argb32(b.view()[0..<need - 1], 5, 3, 32).is_none(), "one byte short")
+end the_last_row_needs_no_padding
+
+@test
+private a_size_that_cannot_be_is_refused()
+    val b = made_bytes(4, 4, 16)
+    val v = b.view()
+
+    assert(image_from_argb32(v, 4, 4, 16).is_some(), "the size it is")
+    assert(image_from_argb32(v, 0, 4, 16).is_none(), "no width")
+    assert(image_from_argb32(v, 4, 0, 16).is_none(), "no height")
+    assert(image_from_argb32(v, -4, 4, 16).is_none(), "a negative width")
+    assert(image_from_argb32(v, 4, -4, 16).is_none(), "a negative height")
+    assert(image_from_argb32(v, 4, 4, 15).is_none(), "a stride shorter than a row")
+    assert(image_from_argb32(v, 4, 4, 0).is_none(), "no stride")
+    assert(image_from_argb32(v, 4, 4, -16).is_none(), "a negative stride")
+    assert(image_from_argb32(v, 4, 5, 16).is_none(), "a row too few")
+    assert(image_from_argb32(v, 4, 4, 17).is_none(), "padding that is not there")
+    assert(image_from_argb32(v[0..<0], 1, 1, 4).is_none(), "nothing at all")
+end a_size_that_cannot_be_is_refused
+
+// Products that would wrap to something small are refused rather than believed.
+@test
+private a_size_whose_product_overflows_is_refused()
+    val b = made_bytes(4, 4, 16)
+    val v = b.view()
+
+    assert(image_from_argb32(v, 1_073_741_824, 1, 16).is_none(), "a row of 2^32 bytes")
+    assert(image_from_argb32(v, 1_073_741_825, 1, 2_147_483_647).is_none(), "a row that wraps to four")
+    assert(image_from_argb32(v, 1, 5, 1_073_741_824).is_none(), "a stride whose four rows are 2^32")
+    assert(image_from_argb32(v, 1, 3, 2_147_483_647).is_none(), "the longest stride")
+    assert(image_from_argb32(v, 32768, 1, 131072).is_none(), "wider than a surface can be")
+    assert(image_from_argb32(v, 1, 32768, 4).is_none(), "taller than a surface can be")
+
+    // Two gigabytes are refused by their size alone: the slice says the bytes are there, and nothing
+    // reads them.
+    val claimed = as_ptr(v)[0..<4_000_000_000usize]
+
+    assert(image_from_argb32(claimed, 30000, 30000, 120000).is_none(), "past what PlutoVG counts")
+end a_size_whose_product_overflows_is_refused
+
+@test
+private an_image_keeps_its_pixels_when_the_source_changes()
+    var b = made_bytes(4, 4, 16)
+    val img = image_from_argb32(b.view(), 4, 4, 16).unwrap()
+
+    for i in 0..<b.len()
+        b[i] = 0
+
+    for y in 0..<4
+        for x in 0..<4
+            assert(argb(img.pixels, x, y) == made(x, y), s"at ${x},${y}")
+end an_image_keeps_its_pixels_when_the_source_changes
+
+// The same image, new pixels, and what is already on a surface stays as it was drawn.
+@test
+private replacing_pixels_changes_the_next_drawing_only()
+    var b: Buf[u8] = buf()
+
+    for i in 0..<3 * 12 do b.push(0xFF)
+
+    val img = image_from_argb32(b.view(), 2, 3, 12).unwrap()
+    val s = a_ground(4, 3)
+    var c = canvas_on(s, 1.0)
+
+    c.draw_native_part(Rect(0, 0, 2, 3), 0, 0, img)
+    assert(img.replace_argb32(made_bytes(2, 3, 12).view(), 12), "the same size")
+    assert(argb(s, 0, 0) == 0xFFFFFFFFu32 && argb(s, 1, 2) == 0xFFFFFFFFu32, "drawn before")
+
+    c.draw_native_part(Rect(0, 0, 2, 3), 0, 0, img)
+    assert_shows(s, img, (0, 0, 2, 3), 0, 0, "drawn after")
+end replacing_pixels_changes_the_next_drawing_only
+
+@test
+private a_refused_replacement_changes_nothing()
+    val img = made_image(4, 4)
+    var b: Buf[u8] = buf()
+
+    for i in 0..<64 do b.push(0)
+
+    assert(!img.replace_argb32(b.view()[0..<63], 16), "a byte short")
+    assert(!img.replace_argb32(b.view(), 15), "a stride too short")
+    assert(!img.replace_argb32(b.view(), -16), "a negative stride")
+
+    for y in 0..<4
+        for x in 0..<4
+            assert(argb(img.pixels, x, y) == made(x, y), s"at ${x},${y}")
+end a_refused_replacement_changes_nothing
+
+// ## One to one, on the real backend
+
+// At whole and fractional densities, at odd places, at offsets before, inside, at and beyond the
+// edges: each pixel of the room is the image's own, and each pixel outside is untouched.
+@test
+private every_pixel_is_the_images_own_at_any_density_place_and_offset()
+    val img = made_image(23, 17)
+
+    for k in [1.0, 2.0, 1.5, 1.25, 1.3, 2.75]
+        for at in [Rect(0, 0, 8, 6), Rect(1, 3, 7, 5), Rect(3, 1, 9, 9), Rect(5, 5, 1, 1)]
+            for off in [(0, 0), (1, 1), (5, 3), (22, 16), (23, 0), (0, 17), (100, 100), (-1, -2), (-40, 0),
+                        (0, -40), (1_000_000_000, 0), (-1_000_000_000, 0)]
+                val s = a_ground(40, 40)
+                var c = canvas_on(s, k)
+                val edges = (snapped(at.x, k), snapped(at.y, k), snapped(at.right(), k), snapped(at.bottom(), k))
+
+                native_image(img, off.0, off.1).paint(&c, at)
+                assert_shows(s, img, edges, off.0, off.1, s"${k}, ${at.x},${at.y}, ${off.0},${off.1}")
+end every_pixel_is_the_images_own_at_any_density_place_and_offset
+
+// A window's own translation, by half pixels and off the left edge, moves the image and its cut together.
+@test
+private a_translation_moves_the_image_and_its_edge_together()
+    val img = made_image(9, 9)
+
+    for move in [0.0, 0.25, 0.5, 0.75, -2.5, -3.25]
+        val s = a_ground(24, 24)
+        val vg = plutovg.canvas(s).unwrap()
+
+        vg.translate(f32(move), f32(move))
+        vg.scale(1.5, 1.5)
+
+        var c = pluto_canvas(vg, a_font(), 15.0)
+        val from = int((3.0 * 1.5 + move).round())
+        val to = int((8.0 * 1.5 + move).round())
+
+        native_image(img, 1, 2).paint(&c, Rect(3, 3, 5, 5))
+        assert_shows(s, img, (from, from, to, to), 1, 2, s"moved ${move}")
+end a_translation_moves_the_image_and_its_edge_together
+
+// At its natural size the whole image shows, wherever it is: rounding the room never costs a row.
+@test
+private the_natural_size_shows_the_whole_image()
+    for k in [1.0, 2.0, 1.5, 1.25, 1.3, 2.75]
+        for n in 1..<15
+            val img = made_image(n, n)
+
+            for at in 0..<6
+                val s = a_ground(64, 64)
+                var c = canvas_on(s, k)
+                val v = native_image(img)
+                val z = v.measure(&c, Size(500, 500))
+
+                v.paint(&c, Rect(at, at, z.w, z.h))
+
+                val from = snapped(at, k)
+
+                assert_shows(s, img, (from, from, from + n, from + n), 0, 0, s"${n} pixels at ${at}, ${k}")
+end the_natural_size_shows_the_whole_image
+
+// A clip in force still cuts it, and the scroll moves it: at two pixels a point, a list scrolled by
+// three points has moved its picture six pixels up and shows it only inside its window.
+@test
+private a_scroll_clips_and_moves_it()
+    val img = made_image(12, 30)
+
+    for k in [1, 2]
+        val s = a_ground(40, 40)
+        var c = canvas_on(s, real(k))
+
+        scroll(native_image(img), signal(3), 5).paint(&c, Rect(1, 2, 18, 5))
+
+        // The bar is drawn over the right of the window, past the picture at both densities.
+        for y in 0..<40
+            for x in 0..<(1 + 10) * k
+                val (ix, iy) = (x - k, y - 2 * k + 3 * k)
+                val inside = y >= 2 * k && y < 7 * k && ix >= 0 && ix < 12
+
+                if ix < 10 * k then
+                    assert(argb(s, x, y) == (if inside then made(ix, iy) else GROUND), s"${k}: at ${x},${y}")
+end a_scroll_clips_and_moves_it
+
+// Inside a push the image follows its scale, as `draw_native_image` does, and the offset is still
+// counted in the image's own pixels.
+@test
+private a_push_scales_it_with_the_drawing()
+    val img = made_image(6, 6)
+    val s = a_ground(24, 24)
+    var c = canvas_on(s, 1.0)
+
+    c.push_transform(2.0, 4.0, 6.0)
+    assert(c.native_size(Rect(1, 1, 3, 2)) == Size(3, 2), "the image pixels there is room for")
+    c.draw_native_part(Rect(1, 1, 3, 2), 2, 1, img)
+    c.pop_transform()
+
+    for y in 0..<24
+        for x in 0..<24
+            val inside = x >= 6 && x < 12 && y >= 8 && y < 12
+            val want = if inside then made((x - 6) / 2 + 2, (y - 8) / 2 + 1) else GROUND
+
+            assert(argb(s, x, y) == want, s"at ${x},${y}")
+end a_push_scales_it_with_the_drawing
+
+// A translucent image is laid over what is there, once.
+@test
+private a_translucent_pixel_is_blended_once()
+    val img = image_from_argb32([0x00u8, 0x00u8, 0x80u8, 0x80u8], 1, 1, 4).unwrap()
+    val s = plutovg.surface(1, 1).unwrap()
+    var c = canvas_on(s, 1.0)
+
+    c.draw_native_part(Rect(0, 0, 1, 1), 0, 0, img)
+    assert(argb(s, 0, 0) == 0x80800000u32, s"got ${argb(s, 0, 0)}")
+end a_translucent_pixel_is_blended_once
+
+// What is drawn after it is drawn where and how it would have been.
+@test
+private it_leaves_the_canvas_as_it_found_it()
+    val s = a_ground(16, 16)
+    var c = canvas_on(s, 2.0)
+
+    native_image(made_image(3, 3), 1, 1).paint(&c, Rect(0, 0, 2, 2))
+    c.fill(Rect(4, 4, 2, 2), 0xFFFFFFu32)
+
+    assert(argb(s, 8, 8) == 0xFFFFFFFFu32 && argb(s, 11, 11) == 0xFFFFFFFFu32, "the fill")
+    assert(argb(s, 7, 8) == GROUND && argb(s, 12, 11) == GROUND, "and only it")
+    assert(c.pixel_scale() == 2.0, "the density")
+end it_leaves_the_canvas_as_it_found_it
+
+// ## Layout
+
+@test
+private its_natural_size_is_its_pixels_over_the_scale_rounded_up()
+    val img = made_image(13, 6)
+    val v = native_image(img)
+
+    assert(v.measure(&canvas_at(1.0), Size(500, 500)) == Size(13, 6), "one to one")
+    assert(v.measure(&canvas_at(2.0), Size(500, 500)) == Size(7, 3), "at two")
+    assert(v.measure(&canvas_at(1.5), Size(500, 500)) == Size(9, 4), "at one and a half")
+    assert(v.measure(&canvas_at(1.3), Size(500, 500)) == Size(10, 5), "13 at 1.3 are 10, not 11")
+end its_natural_size_is_its_pixels_over_the_scale_rounded_up
+
+private canvas_at(k: real) -> PlutoCanvas = canvas_on(plutovg.surface(1, 1).unwrap(), k)
+
+@test
+private offered_less_it_takes_less()
+    val v = native_image(made_image(40, 30))
+    var c = recorder()
+
+    assert(v.measure(&c, Size(10, 500)) == Size(10, 30), "less width")
+    assert(v.measure(&c, Size(500, 7)) == Size(40, 7), "less height")
+    assert(v.measure(&c, Size(0, -5)) == Size(0, 0), "none, and never less than none")
+end offered_less_it_takes_less
+
+// Between two lines of text in a window too short for it, `.flex()` gives it what they leave and the
+// line below stays in the window.
+@test
+private what_is_around_it_keeps_its_place()
+    var c = recorder()
+    val v = column([text("a"), native_image(made_image(200, 300)).flex(), text("b")])
+
+    v.paint(&c, Rect(0, 0, 100, 100))
+
+    val h = c.text_size("a").h
+
+    assert(c.dump().contains(s"clip 0,${h} 100x${100 - 2 * h}\n"), s"the room between them:\n${c.dump()}")
+    assert(c.dump().contains(s"text 0,${100 - h} "), s"the line below:\n${c.dump()}")
+end what_is_around_it_keeps_its_place
+
+// ## The offset and the room
+
+@test
+private an_offset_is_kept_where_the_image_fills_the_room()
+    val img = made_image(20, 10)
+    val room = Size(8, 6)
+
+    assert(native_offset(img, room, 5, 2) == (5, 2), "in range")
+    assert(native_offset(img, room, 12, 4) == (12, 4), "the last")
+    assert(native_offset(img, room, 13, 5) == (12, 4), "one beyond")
+    assert(native_offset(img, room, -1, -9) == (0, 0), "before")
+    assert(native_offset(img, Size(20, 10), 3, 3) == (0, 0), "a room it fits exactly")
+    assert(native_offset(img, Size(50, 6), 3, 3) == (0, 3), "a room wider than it")
+end an_offset_is_kept_where_the_image_fills_the_room
+
+// The room is what is painted on, in device pixels, and is written once until it changes.
+@test
+private the_room_is_told_when_it_changes()
+    val room: &Signal[Size] = signal(Size(0, 0))
+    val v = native_image(made_image(30, 30), 0, 0, Some(room))
+    var c = canvas_on(a_ground(40, 40), 1.5)
+
+    v.paint(&c, Rect(1, 0, 5, 4))
+    assert(room.read() == Size(7, 6), s"from 2 to 9, got ${room.read().w}x${room.read().h}")
+
+    val before = writes()
+
+    v.paint(&c, Rect(1, 0, 5, 4))
+    assert(writes() == before, "the same room asks for no frame")
+
+    v.paint(&c, Rect(2, 0, 5, 4))
+    assert(room.read() == Size(8, 6) && writes() == before + 1, "from 3 to 11")
+
+    v.paint(&c, Rect(2, 0, 0, 4))
+    assert(room.read() == Size(0, 6), "no width")
+end the_room_is_told_when_it_changes
+
+// The offset it gives at the end of the image puts the last pixel on the last pixel of the room.
+@test
+private the_last_offset_shows_the_last_pixel_at_the_edge()
+    val img = made_image(30, 30)
+    val room: &Signal[Size] = signal(Size(0, 0))
+    val at = Rect(1, 3, 5, 5)
+
+    for k in [1.0, 1.5, 2.0, 1.3]
+        val s = a_ground(40, 40)
+        var c = canvas_on(s, k)
+
+        native_image(img, 0, 0, Some(room)).paint(&c, at)
+
+        val (x, y) = native_offset(img, room.read(), 1000, 1000)
+
+        native_image(img, x, y, Some(room)).paint(&c, at)
+        assert(argb(s, snapped(6, k) - 1, snapped(8, k) - 1) == made(29, 29), s"at ${k}")
+end the_last_offset_shows_the_last_pixel_at_the_edge
+
+// ## The recorder, a survey, and a backend that has only what it must
+
+@test
+private the_recorder_shows_the_clip_and_the_image()
+    val img = made_image(40, 30)
+
+    assert_draws(native_image(img, 3, 4), "clip 5,6 10x8\nimage 2,2 40x30 of 40x30\nunclip\n")
+    assert_draws(native_image(img, -3, 0), "clip 5,6 10x8\nimage 8,6 40x30 of 40x30\nunclip\n")
+    assert_draws(native_image(img, 39, 29), "clip 5,6 10x8\nimage -34,-23 40x30 of 40x30\nunclip\n")
+    assert_draws(native_image(img, 40, 0), "")
+    assert_draws(native_image(img, 0, 30), "")
+    assert_draws(native_image(img, -10, 0), "")
+    assert_draws(native_image(img, 0, -8), "")
+end the_recorder_shows_the_clip_and_the_image
+
+private assert_draws(v: &View, expected: string)
+    var c = recorder()
+
+    v.paint(&c, Rect(5, 6, 10, 8))
+    assert(c.dump() == expected, s"expected:\n${expected}got:\n${c.dump()}")
+end assert_draws
+
+// A snapshot has one image, where the room is, and does not write the room down.
+@test
+private a_snapshot_reports_the_room()
+    val room: &Signal[Size] = signal(Size(1, 1))
+    val v = native_image(made_image(40, 30), 3, 4, Some(room)).named("page")
+    var c = canvas_on(a_ground(40, 40), 2.0)
+    val s = snapshot(v, &c, Rect(0, 0, 10, 8))
+
+    assert(s.find("page").unwrap().rect == Rect(0, 0, 10, 8), "where it is")
+    assert(room.read() == Size(1, 1), "and the room is a frame's to tell")
+end a_snapshot_reports_the_room
+
+// A backend with a density and no `draw_native_part` of its own: the offset reaches it as a translation
+// in points, so an odd number of device pixels is not rounded away.
+private struct Dense
+    ops: Buf[string]
+
+impl Canvas for Dense
+    override pixel_scale(*self) -> real = 2.0
+
+    override push_transform(*self, scale: real, dx: real, dy: real) = self.ops.push(s"push ${scale} ${dx},${dy}")
+
+    override pop_transform(*self) = self.ops.push("pop")
+
+    override draw_native_image(*self, x: int, y: int, img: &Image) = self.ops.push(s"native ${x},${y}")
+
+    fill(*self, r: Rect, color: u32, radius: int) = ()
+
+    stroke(*self, r: Rect, color: u32, width: int, radius: int, dash: int) = ()
+
+    text(*self, r: Rect, t: string) = ()
+
+    clip(*self, r: Rect) = self.ops.push(s"clip ${r.x},${r.y} ${r.w}x${r.h}")
+
+    unclip(*self) = self.ops.push("unclip")
+
+    ink(*self, color: u32) = ()
+
+    unink(*self) = ()
+
+    hovered(*self, r: Rect) -> bool = false
+
+    pressed(*self, r: Rect) -> bool = false
+
+    text_size(*self, s: string) -> Size = Size(8, 16)
+
+    raise_above(*self, v: &View, at: Rect) = ()
+
+    take_overlays(*self) -> Buf[Overlay] = buf()
+
+    hit(*self, r: Rect, f: &Fn() -> unit) = ()
+end Canvas
+
+@test
+private a_dense_backend_without_its_own_is_moved_by_half_points()
+    var c = Dense(buf())
+    val room: &Signal[Size] = signal(Size(0, 0))
+
+    native_image(made_image(40, 30), 3, -1, Some(room)).paint(&c, Rect(5, 6, 10, 8))
+
+    val v = c.ops.view()
+
+    assert(v.len == 5, s"${v.len} calls")
+    assert(v[0] == "clip 5,6 10x8" && v[1] == "push 1 -1.5,0.5" && v[2] == "native 5,6", v[1])
+    assert(v[3] == "pop" && v[4] == "unclip", "and both undone")
+    assert(room.read() == Size(20, 16), "the room in device pixels")
+end a_dense_backend_without_its_own_is_moved_by_half_points

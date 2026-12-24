@@ -647,6 +647,9 @@ impl Canvas for Survey
 
         if self.clips.shows(self.xforms.now().rect(r)) then self.leaf("image", r)
 
+    // Reported as the room it is shown in, whatever part of the image that is.
+    override draw_native_part(*self, r: Rect, x: int, y: int, img: &Image) = self.draw_image(r, img, 0)
+
     // Counted and nothing more: the `icon` or `drawing` that drew it has already reported itself, with
     // its label.
     override draw_path(*self, r: Rect, view: real, steps: []const PathStep, fill: Option[u32],

@@ -1,0 +1,79 @@
+module sh.sysl.ui
+
+// A view built from the room it is given: a chart that picks its number of labels, a page fitted to its
+// pane, a sidebar that becomes a strip of icons when it is narrow.
+//
+// **An ordinary tree is built before anything is measured**, so what builds it can only guess how much
+// room there will be. This one's body is called while the frame is painted, when that is known.
+//
+// **Nothing downstream can tell a late view from one built with the tree**, because nothing in the
+// toolkit keeps a view between frames: the focus and a field's undo go by id, a drag by its rectangle, a
+// scroll's offset is a signal its caller owns, and the hit list holds its handlers itself. The body is
+// painted in place, so its views take their turn in the order the keyboard moves in, and a `scroll` in
+// it is one like any other.
+struct Sized
+    body: &Fn(int, int) -> &View
+    private own: &Own
+
+// How large the body came out on each side that was last offered with no end, or -1 for a side that has
+// one.
+private struct Own
+    w: int
+    h: int
+
+impl View for Sized
+    // **All the room offered, and where there is no end to it, as much as the body wants there.** A list
+    // offers its content an endless height, and a view that took all of that would make the list a
+    // million points long. So the body is built once to be measured, and again to be painted in the room
+    // that came of it.
+    //
+    // **What it wanted is kept, because it is offered room twice.** A `column` in a list is measured with
+    // no end and then painted in the height that came of it, which it shares out again: a view that now
+    // took all it was offered would push whatever follows it out of the column.
+    measure(&self, c: *Canvas, avail: Size) -> Size
+        val room = Size(positive(avail.w), positive(avail.h))
+
+        if endless(room.w) || endless(room.h)
+            val s = if room.w == 0 || room.h == 0 then Size(0, 0)
+                    else (self.body)(room.w, room.h).measure(c, room)
+
+            self.own.w = if endless(room.w) then s.w else -1
+            self.own.h = if endless(room.h) then s.h else -1
+
+        Size(taken(self.own.w, room.w), taken(self.own.h, room.h))
+    end measure
+
+    // Nothing is built for no room, so a body may divide by either number.
+    paint(&self, c: *Canvas, r: Rect) =
+        if r.w > 0 && r.h > 0 then (self.body)(r.w, r.h).paint(c, r)
+end View
+
+// The view `body` answers for the room layout gives it, a width and a height in points, both at least 1.
+//
+//     sized((w, h) -> if w < 200 then icons() else row([icons(), names()]))
+//
+// It takes all the room it is offered, so beside others in a `column` or a `row` it is given `.flex()`,
+// as any view that fills is, or `.frame(w, h)`.
+//
+// **Where the room has no end**, in a `scroll` downwards or in a popover both ways, it is as large as
+// what `body` answers. `body` is then called first with a number near a million for that side, to be
+// measured, and again with the room that gave it: one that works out its size from an endless side
+// has no size, so it goes by the other.
+//
+// **`body` is called every time the view is painted**, and once more each time an endless one is
+// measured, a `snapshot` and a search for where the keyboard goes next included. So it only builds: a
+// signal made in it is a new one every frame, and one written in it asks for another frame for ever.
+// Signals, ids and images are made outside it, as they are for any tree.
+//
+// **One view is for one place in a tree**: it remembers how large it was in a list, and the same one put
+// in a pane as well would be that large there.
+sized(body: &Fn(int, int) -> &View) -> &View = Sized(body, Own(-1, -1))
+
+// Whether a side of the room offered is one with no end. The toolkit offers a million for that, and
+// what is around a view may have taken its padding out of it.
+private endless(n: int) -> bool = n >= 500_000
+
+// How much of `room` a side takes: what the body wanted there, or all of it.
+private taken(own: int, room: int) -> int = if own >= 0 && own < room then own else room
+
+private positive(n: int) -> int = if n > 0 then n else 0

@@ -603,6 +603,41 @@ impl Canvas for PlutoCanvas
         self.vg.fill()
         self.vg.restore()
 
+    override native_size(*self, r: Rect) -> Size
+        val (left, top, right, bottom) = native_edges(self.vg, r)
+        val s = self.xforms.now().scale
+
+        Size(whole_pixels(real(right - left) / s), whole_pixels(real(bottom - top) / s))
+    end native_size
+
+    // **Cut by the path rather than by a clip**: the path is the part of the image inside the snapped
+    // edges, so outside every push its sides are on whole device pixels and none is half covered.
+    override draw_native_part(*self, r: Rect, x: int, y: int, img: &Image)
+        val (left, top, right, bottom) = native_edges(self.vg, r)
+        val s = self.xforms.now().scale
+
+        // Where the image's own top-left pixel lands, and the part of it the room shows. In `real`,
+        // which holds any offset exactly; what is left after the test is small enough for an `f32`.
+        val at_x = real(left) - real(x) * s
+        val at_y = real(top) - real(y) * s
+        val x0 = greater(real(left), at_x)
+        val y0 = greater(real(top), at_y)
+        val x1 = lesser(real(right), at_x + real(img.width()) * s)
+        val y1 = lesser(real(bottom), at_y + real(img.height()) * s)
+
+        if x1 <= x0 || y1 <= y0 then return
+
+        self.vg.save()
+        self.vg.reset_transform()
+        self.vg.translate(f32(at_x), f32(at_y))
+        self.vg.scale(f32(s), f32(s))
+        self.vg.texture(img.pixels)
+        self.vg.begin()
+        self.vg.rect(f32((x0 - at_x) / s), f32((y0 - at_y) / s), f32((x1 - x0) / s), f32((y1 - y0) / s))
+        self.vg.fill()
+        self.vg.restore()
+    end draw_native_part
+
     override draw_image(*self, r: Rect, img: &Image, radius: int)
         val w = img.width()
         val h = img.height()
@@ -822,6 +857,24 @@ line_height(m: plutovg.Metrics) -> int
     val drop = if m.descent < 0.0 then -m.descent else m.descent
 
     int(m.ascent + drop + m.line_gap)
+
+private greater(a: real, b: real) -> real = if a > b then a else b
+
+private lesser(a: real, b: real) -> real = if a < b then a else b
+
+// The device pixels `r` is drawn on for a native image, as its left, top, right and bottom. **Each
+// corner is snapped as `draw_native_image` snaps its anchor**, so the image and the edge it is cut
+// at are on the same pixels and two rectangles that share a side still share it.
+private native_edges(vg: &plutovg.Canvas, r: Rect) -> (int, int, int, int)
+    var matrix: [6]f32
+
+    native.canvas_get_matrix(vg.handle, &matrix[0])
+
+    val (left, top) = native_pixel_anchor(matrix[..], r.x, r.y)
+    val (right, bottom) = native_pixel_anchor(matrix[..], r.right(), r.bottom())
+
+    (left, top, right, bottom)
+end native_edges
 
 // Device-space placement uses the complete affine matrix, not just a guessed DPI.
 private[ui] native_pixel_scale(m: []const f32) -> real =
