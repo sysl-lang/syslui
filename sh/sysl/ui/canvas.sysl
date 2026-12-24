@@ -536,11 +536,13 @@ trait Canvas
     // **This is the shape the header refuses, and it is admitted on the terms `draw_image` was**: an
     // icon is not expressible as rectangles at any price, and the default draws nothing, so a backend
     // with no rasterizer shows a frame with the glyph missing rather than a wrong one. Nothing in the
-    // toolkit's own controls draws through it; only an `icon` an application asked for does.
+    // toolkit's own controls draws through it; only an `icon` or a `drawing` an application asked for
+    // does.
     //
     // **The stroke width is in points of `r`, not in the steps' coordinates**, so a 24-wide icon and a
-    // 1-wide one drawn the same size have the same weight of line. `r` is square for an icon; one that
-    // is not stretches the drawing and measures the stroke along `x`.
+    // 1-wide one drawn the same size have the same weight of line. `r` is square for an icon, and for a
+    // `drawing`, which is as wide as `r` and clipped to its own height; one that is not square stretches
+    // the drawing and measures the stroke along `x`.
     draw_path(*self, r: Rect, view: real, steps: []const PathStep, fill: Option[u32],
               stroke: Option[(u32, real)]) = ()
 

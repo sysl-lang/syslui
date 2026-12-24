@@ -144,20 +144,24 @@ impl View for Icon
 
         if s == 0 || self.view <= 0.0 || !c.visible(box) then return
 
-        val v = self.paths.view()
-
-        for i in 0..<v.len
-            val fill = resolved(c, v[i].inside)
-            val stroke = if v[i].width <= 0.0 then None else resolved(c, v[i].outline)
-
-            if fill.is_some() || stroke.is_some()
-                c.draw_path(box, self.view, v[i].steps.view(), fill, stroke match
-                    Some(k) -> Some((k, v[i].width))
-                    None -> None)
+        paint_paths(c, box, self.view, self.paths.view())
     end paint
 
+// Paint each path in turn, the later over the earlier, in a square box `view` wide that lands on `box`.
+// This is the one place a `Path` becomes calls on a canvas, for an `icon` and a `drawing` alike.
+private[ui] paint_paths(c: *Canvas, box: Rect, view: real, paths: []const Path)
+    for i in 0..<paths.len
+        val fill = resolved(c, paths[i].inside)
+        val stroke = if paths[i].width <= 0.0 then None else resolved(c, paths[i].outline)
+
+        if fill.is_some() || stroke.is_some()
+            c.draw_path(box, view, paths[i].steps.view(), fill, stroke match
+                Some(k) -> Some((k, paths[i].width))
+                None -> None)
+end paint_paths
+
 // The colour a paint means on this canvas right now, or nothing for `Clear`.
-private resolved(c: *Canvas, p: Paint) -> Option[u32] = p match
+private[ui] resolved(c: *Canvas, p: Paint) -> Option[u32] = p match
     Clear -> None
     Ink -> Some(c.text_ink())
     Tone(role) -> Some(c.theme().color(role))

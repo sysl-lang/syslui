@@ -1,0 +1,148 @@
+module sh.sysl.ui
+
+import sysl.buf.{Buf, buf}
+
+// Lines and shapes on a surface of the program's own proportions: a chart, a diagram, a figure.
+//
+// **An `icon` is one glyph and always square; this is the same paths in a box of any shape.** The
+// paths are `path()`'s, with its fills, strokes and round caps and joins, so whatever draws an icon
+// draws a part of a figure, and a canvas that can trace one can trace the other.
+//
+// **The box and the size are one pair of numbers and a scale, not two pairs.** A box of 640 by 480
+// shown in a rectangle of 300 by 300 has no right answer -- stretched, cut or with gaps -- and a caller
+// who could write that would write it by accident. `scale` is how many points one unit takes, so a
+// unit is a point unless something else is asked for, and a circle is always round.
+//
+// **Text is part of the drawing, because nothing outside could put it in the right place.** The
+// number under a tick belongs at the tick, and how far along that is depends on the width a filling
+// drawing was given, which is known only while it is painted. So a `Note` is held at a point of the
+// box, beside the paths, and drawn by the canvas's own text.
+//
+// **What is in the box scales; how heavy it looks does not.** A stroke is as many points wide and
+// text as many points tall whatever the scale, so a chart in a wide window has more room, not
+// thicker lines, and its labels match the text around it. `.font_size` and `.foreground` on the
+// drawing reach its notes as they reach any other text.
+//
+// **Everything is cut at the edge of the box**, so a line that runs off a chart's range does not cross
+// its neighbours. A stroke along the very edge loses its outer half: leave a margin.
+
+// A line of text held at a point of a drawing's box.
+//
+// `across` and `down` say which part of the text is on the point: `Leading` starts there, `Centre` has
+// its middle there and `Trailing` ends there. The number under a tick is `.Centre, .Leading`, and the
+// one left of a tick is `.Trailing, .Centre`.
+struct Note
+    text: string
+    x: real
+    y: real
+    across: Align
+    down: Align
+    color: Paint
+
+// Text for a `drawing`, its top left corner at `(x, y)` and in the ink unless told otherwise.
+note(text: string, x: real, y: real, across: Align = Align.Leading, down: Align = Align.Leading,
+     color: Paint = Paint.Ink) -> Note = Note(text, x, y, across, down, color)
+
+// The view.
+struct Drawing
+    paths: Buf[Path]
+    notes: Buf[Note]
+    width: real
+    height: real
+    scale: real
+    fill_width: bool
+    label: string
+
+    // The size it has when it is `w` points wide. A box or a width of nothing is no size at all.
+    private at_width(&self, w: int) -> Size
+        if w <= 0 || self.width <= 0.0 || self.height <= 0.0 then return Size(0, 0)
+
+        Size(w, whole(real(w) * self.height / self.width))
+
+    private wanted(&self, room: int) -> Size =
+        self.at_width(if self.fill_width then room else whole(self.width * self.scale))
+
+    // Where the box lands in `r`: in the middle, and for a filling one no taller than `r`, since a
+    // whole chart with room beside it is worth more than one without its axis.
+    private placed(&self, r: Rect) -> Rect
+        var s = self.wanted(r.w)
+
+        if self.fill_width && s.h > r.h then s = self.at_width(whole(real(r.h) * self.width / self.height))
+
+        Rect(r.x + (r.w - s.w) / 2, r.y + (r.h - s.h) / 2, s.w, s.h)
+    end placed
+
+    // `draw_path` takes a square, so it is given one as wide as the box: both axes then have the box's
+    // own scale, and the clip is what ends the drawing at its height.
+    private draw(&self, c: *Canvas, box: Rect)
+        paint_paths(c, Rect(box.x, box.y, box.w, box.w), self.width, self.paths.view())
+
+        val each = real(box.w) / self.width
+        val v = self.notes.view()
+
+        for i in 0..<v.len
+            resolved(c, v[i].color) match
+                Some(color) ->
+                    c.ink(color)
+                    c.text_run(real(box.x) + v[i].x * each - part(v[i].across, c.text_advance(v[i].text)),
+                               whole(real(box.y) + v[i].y * each - part(v[i].down, real(c.text_size(v[i].text).h))),
+                               v[i].text)
+                    c.unink()
+                None -> ()
+    end draw
+end Drawing
+
+impl View for Drawing
+    measure(&self, c: *Canvas, avail: Size) -> Size = self.wanted(avail.w)
+
+    paint(&self, c: *Canvas, r: Rect)
+        val box = self.placed(r)
+        val shown = meet(box, r)
+
+        c.survey() match
+            Some(n) ->
+                n.open("drawing", box)
+                if self.label.len > 0 then n.label(self.label)
+            None -> ()
+
+        if shown.w > 0 && shown.h > 0 && c.visible(shown)
+            c.clip(shown)
+            self.draw(c, box)
+            c.unclip()
+
+        c.survey() match
+            Some(n) -> n.close()
+            None -> ()
+    end paint
+
+// The nearest whole number of points.
+private whole(v: real) -> int = int((v + 0.5).floor())
+
+// How much of a length comes before the point it is held at.
+private part(a: Align, length: real) -> real = a match
+    Leading -> 0.0
+    Centre -> length / 2.0
+    Trailing -> length
+
+// Paths, and notes over them, in a box `width` by `height` with y growing downward. It takes that many
+// points, times `scale`; with `fill_width` it is instead as wide as the room it is given, and as tall
+// as keeps the box's proportions. `label` is what a snapshot calls it, and each note is reported inside
+// it as text.
+//
+//     var line = path()
+//
+//     line.move_to(30, 80)
+//     line.line_to(110, 35)
+//     line.line_to(190, 50)
+//     line.stroke(2.0, .Tone(.Accent))
+//
+//     drawing([line], 200, 100, notes = [note("0", 26, 80, .Trailing, .Centre)], label = "Sales")
+drawing(paths: []const Path, width: real, height: real, scale: real = 1.0, fill_width: bool = false,
+        notes: []const Note = [], label: string = "") -> &View
+    var p: Buf[Path] = buf()
+    var n: Buf[Note] = buf()
+
+    p.extend(paths)
+    n.extend(notes)
+    Drawing(p, n, width, height, scale, fill_width, label)
+end drawing
