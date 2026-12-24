@@ -62,6 +62,9 @@ struct Field
     // Called once each time this field stops being the focused one.
     on_blur: &Fn() -> unit
 
+    // Called with the new text after the user changed it, never for a text the program set.
+    on_change: &Fn(string) -> unit
+
 impl View for Field
     measure(&self, c: *Canvas, avail: Size) -> Size =
         Size(self.width, self.rows * c.text_size("").h + 2 * FIELD_PAD)
@@ -78,9 +81,13 @@ impl View for Field
 
         stop_here(c, self.id, r)
 
-        val mine = c.focus() == self.id
+        val given = c.focus() == self.id
 
-        if mine then c.watch_focus(self.id, self.on_blur)
+        // **This may tell the field that had the keyboard of its loss**, and its `on_blur` may send the
+        // keyboard elsewhere, or back. Then this field never had it: the caret and the keys are not its own.
+        if given then c.watch_focus(self.id, self.on_blur)
+
+        val mine = c.focus() == self.id
         val was = self.text.read()
         val inner = Rect(r.x + FIELD_PAD, r.y + FIELD_PAD, r.w - 2 * FIELD_PAD, r.h - 2 * FIELD_PAD)
 
@@ -95,22 +102,41 @@ impl View for Field
             else (Edited(was, nothing_selected()), false)
 
         if mine then w.sel = e.sel
-        if mine || self.multiline then follow(c, w, e.text, clamped(w.sel, e.text).head, inner)
-        else w.left = 0
-
         if mine && e.text != was then self.text.set(e.text)
         if mine && e.sel != c.editing() then c.edit(e.sel)
+
+        // After `edit`, which forgets it, and before a handler, which may write another text or place the
+        // caret itself.
+        if mine then w.held = Some(e.text)
+
+        // **What is drawn is what `on_change` left in the signal**, so a letter it refuses is never seen.
+        // Before `on_enter`, so that a submit in the same frame finds the text as the handler left it.
+        var shown = e
+
+        if e.text != was
+            (self.on_change)(e.text)
+            shown = left_by_handler(c, w, e, self.text.read())
+
+        if mine || self.multiline
+            val sel = if mine then shown.sel else clamped(w.sel, shown.text)
+
+            follow(c, w, shown.text, clamped(sel, shown.text).head, inner)
+        else w.left = 0
 
         // **After the text is written**, so a submit reads what was typed in the same frame as the
         // Enter -- a person who types the last digit and presses Enter quickly enough lands both in one.
         // Only when the keys were applied at all: a frame that was a drag or a tap ignored them.
         if keyed then answer(self, c.keys())
 
+        // **A key that moved the keyboard is spent**, whichever handler moved it: an Enter that goes on to an
+        // area is not a newline in it, nor the digit that filled one field of a code the next one's too.
+        if given && c.focus() != self.id then c.keys_spent()
+
         val noted = c.survey()
 
         noted match
             Some(n) ->
-                n.open(if self.multiline then "textarea" else "textfield", r, Words.Ignored, e.text,
+                n.open(if self.multiline then "textarea" else "textfield", r, Words.Ignored, shown.text,
                        if mine then "focused" else "")
                 n.label(self.hint)
             None -> ()
@@ -124,8 +150,8 @@ impl View for Field
         // than the exception, and an unclipped one would be drawn straight through the border.
         c.clip(inner)
 
-        if e.text.len == 0 && self.hint.len > 0 && !mine then hint(c, inner, self.hint)
-        else run(c, w, inner, e.text, e.sel, mine)
+        if shown.text.len == 0 && self.hint.len > 0 && !mine then hint(c, inner, self.hint)
+        else run(c, w, inner, shown.text, shown.sel, mine)
 
         c.unclip()
         c.hit(r, self.grab)
@@ -134,6 +160,16 @@ impl View for Field
             Some(n) -> n.close()
             None -> ()
     end paint
+
+// The text and the caret to draw once `on_change` has been told of `e` and the signal holds `now`.
+//
+// **It only looks**: the next frame carries the caret into a text the program set, and doing it here as
+// well would do it twice. A caret the handler placed itself is where it said.
+private left_by_handler(c: *Canvas, w: &Writing, e: Edited, now: string) -> Edited
+    if c.focus() == w.id && w.held.is_none() then return Edited(now, clamped(c.editing(), now))
+
+    if now == e.text then e else Edited(now, moved_with(e.sel, e.text, now))
+end left_by_handler
 
 // The two keys a field hands back to the application, in the order they arrived.
 private answer(f: &Field, ps: []const Press)
@@ -150,7 +186,8 @@ private answer(f: &Field, ps: []const Press)
 // **Enter calls `on_enter` and Escape calls `on_escape`**, after any text typed in the same frame has
 // been written -- the submit and the cancel of a form, or of a spreadsheet's cell. The field keeps the
 // keyboard either way: whether a submitted field stays focused, or a cancelled one puts its old text
-// back, is the application's to decide, and both are a line in the handler. Neither key changes the
+// back, is the application's to decide, and both are a line in the handler. One that gives another field
+// the keyboard does not give it the keys of that frame. Neither key changes the
 // text. Both do nothing by default, as they did before the two were here (since 0.1.16).
 //
 // **`on_blur` is called once each time the field stops being the focused one**: a press anywhere
@@ -162,10 +199,18 @@ private answer(f: &Field, ps: []const Press)
 // painted that frame (scrolled away, its panel closed); a field that is simply no longer drawn while
 // still holding the keyboard is not blurred until something else takes it. Tab is an ordinary key
 // that the library does not turn into a focus move. Defaults to nothing.
+//
+// **`on_change` is called with the new text after the user changed it**: typing, a paste, a cut, a delete,
+// an undo or a redo. **Never for a text the program set**, so a handler may write the signal, and what it
+// writes is what the frame draws, its caret by the rule for any text the program sets. The signal holds the
+// new text by then, and `on_enter` or `on_escape` of the same frame comes after. The keys of one frame are
+// one change, and keys that leave the text as it was are none. A handler that gives another field the
+// keyboard does not give it the keys of that frame. Text composed by an input method arrives
+// when it is committed, as one change; what is still being composed is not in the text. Defaults to nothing.
 text_field(text: &Signal[string], id: int, width: int = 200, hint: string = "",
            on_enter: &Fn() -> unit = () -> (), on_escape: &Fn() -> unit = () -> (),
-           on_blur: &Fn() -> unit = () -> ()) -> &View =
-    Field(text, id, width, 1, false, hint, () -> (), on_enter, on_escape, on_blur)
+           on_blur: &Fn() -> unit = () -> (), on_change: &Fn(string) -> unit = s -> ()) -> &View =
+    Field(text, id, width, 1, false, hint, () -> (), on_enter, on_escape, on_blur, on_change)
 
 // Several lines of it. **Lines are the ones in the text**: nothing wraps, so a long paragraph is one
 // line that scrolls sideways. Wrapping needs the canvas to measure candidate breaks, which is a
@@ -173,11 +218,11 @@ text_field(text: &Signal[string], id: int, width: int = 200, hint: string = "",
 // something wants it.
 //
 // **Escape calls `on_escape`, and Enter is a newline** rather than a submit, which is what it is in an
-// area; a form submits an area with a button.
+// area; a form submits an area with a button. `on_blur` and `on_change` are a field's.
 text_area(text: &Signal[string], id: int, width: int = 320, rows: int = 5,
           hint: string = "", on_escape: &Fn() -> unit = () -> (),
-          on_blur: &Fn() -> unit = () -> ()) -> &View =
-    Field(text, id, width, rows, true, hint, () -> (), () -> (), on_escape, on_blur)
+          on_blur: &Fn() -> unit = () -> (), on_change: &Fn(string) -> unit = s -> ()) -> &View =
+    Field(text, id, width, rows, true, hint, () -> (), () -> (), on_escape, on_blur, on_change)
 
 // ## The three things a paint has to work out
 
@@ -193,14 +238,14 @@ private typing(c: *Canvas, w: &Writing, s: string, r: Rect, inner: Rect, multili
     // **A field given the keyboard by anything but a press has its text selected**, so that typing
     // replaces it, as Tab does everywhere; an area has the caret it was left with.
     if arrived
-        if multiline then c.edit(clamped(w.sel, s))
+        if multiline then c.edit(clamped(w.carried(w.sel, s), s))
         elif !hit
             w.left = 0
             c.edit(Selection(0, s.len))
 
         w.here = true
 
-    val sel = clamped(c.editing(), s)
+    val sel = clamped(if arrived then c.editing() else w.carried(c.editing(), s), s)
     var out = sel
 
     // **A press places the caret where it landed, a double takes the word there and a triple the line**,

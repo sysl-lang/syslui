@@ -2,10 +2,23 @@ module sh.sysl.ui
 @tests
 
 import sysl.buf.{Buf, buf}
+import sysl.seq.{Sequence, generate}
 
 // ## Controls the keyboard can reach: the order it moves in, and the keys that press
 
 private val PAGE: Rect = Rect(0, 0, 400, 400)
+
+// Something of a size, that does `f` as it is painted.
+private struct Block
+    h: int
+    f: &Fn(*Canvas) -> unit
+
+impl View for Block
+    measure(&self, c: *Canvas, avail: Size) -> Size = Size(10, self.h)
+
+    paint(&self, c: *Canvas, r: Rect) = (self.f)(c)
+
+private block(h: int, f: &Fn(*Canvas) -> unit = c -> ()) -> &View = Block(h, f)
 
 private counts(n: &Signal[int]) -> &Fn() -> unit = () -> n.set(n.read() + 1)
 
@@ -193,6 +206,46 @@ private an_id_changes_nothing_until_it_has_the_keyboard()
     framed(named, &b)
     assert_eq(a.dump(), b.dump())
 end an_id_changes_nothing_until_it_has_the_keyboard
+
+// The README's root view, which is how a program gives Tab its usual meaning.
+private struct Tabbing
+    child: &View
+
+impl View for Tabbing
+    measure(&self, c: *Canvas, avail: Size) -> Size = self.child.measure(c, avail)
+
+    paint(&self, c: *Canvas, r: Rect)
+        var tabbed = false
+
+        for p in c.keys()
+            if p.key == Key.Tab
+                tabbed = true
+                if p.shift then c.focus_previous() else c.focus_next()
+
+        if tabbed then c.keys_spent()
+
+        self.child.paint(c, r)
+    end paint
+
+@test
+private a_program_can_make_tab_move_the_keyboard()
+    val d = document("x")
+    val ed: &View = code_editor(d, 2, rows = 4)
+    val v: &View = Tabbing(column([button("a", () -> (), id = 1), ed, button("b", () -> (), id = 3)], 8))
+    var c = recorder()
+
+    framed(v, &c)
+    c.key(press(Key.Tab))
+    assert_eq(framed(v, &c), 1)
+    c.key(press(Key.Tab))
+    assert_eq(framed(v, &c), 2)
+    assert_eq(d.text(), "x", "the editor it moved to does not type it")
+    c.key(press(Key.Tab))
+    assert_eq(framed(v, &c), 3)
+    assert_eq(d.text(), "x")
+    c.key(press(Key.Tab, shift = true))
+    assert_eq(framed(v, &c), 2)
+end a_program_can_make_tab_move_the_keyboard
 
 // ### The click
 
@@ -400,14 +453,11 @@ end a_window_that_loses_the_keyboard_lets_go_of_the_key
 
 // Does `f` once, in the middle of the frame `n` was counted up in: a view drawn before this one acts, and
 // the keyboard moves before the views after it are drawn.
-private when_set(n: &Signal[int], f: &Fn(*Canvas) -> unit) -> &View
-    val reads: &Fn(*Canvas, Rect) -> unit = (c, r) ->
+private when_set(n: &Signal[int], f: &Fn(*Canvas) -> unit) -> &View =
+    block(1, c ->
         if n.read() > 0
             n.set(0)
-            f(c)
-
-    PointerReader(reads).size(1, 1)
-end when_set
+            f(c))
 
 @test
 private the_enter_that_submits_a_field_does_not_press_the_button_it_moves_to()
@@ -422,7 +472,10 @@ private the_enter_that_submits_a_field_does_not_press_the_button_it_moves_to()
     c.key(press(Key.Enter))
     assert_eq(framed(v, &c), 2)
     assert_eq(n.read(), 0)
-    assert_eq(rings(&c), 1, "the ring is there already")
+    assert(c.due() == Some(0.0), "the field was drawn before it lost the keyboard, so another frame is owed")
+    framed(v, &c)
+    assert_eq(rings(&c), 1)
+    assert_eq(n.read(), 0)
     c.key(press(Key.Enter))
     framed(v, &c)
     assert_eq(n.read(), 1)
@@ -431,17 +484,17 @@ end the_enter_that_submits_a_field_does_not_press_the_button_it_moves_to
 @test
 private the_space_that_presses_a_button_is_not_typed_into_the_field_it_moves_to()
     val t = signal("")
-    val asked = signal(0)
-    val v = column([button("edit", counts(asked), id = 1), when_set(asked, c -> c.take_focus(2)), text_field(t, 2)], 8)
-    var c = recorder()
+    val c: &Recorder = recorder()
+    val v = column([button("edit", () -> c.take_focus(2), id = 1), text_field(t, 2)], 8)
 
-    framed(v, &c)
-    next(v, &c)
+    framed(v, &*c)
+    next(v, &*c)
     c.key(typed(" "))
-    assert_eq(framed(v, &c), 2)
-    assert_eq(t.read(), "")
+    c.key(typed("x"))
+    assert_eq(framed(v, &*c), 2)
+    assert_eq(t.read(), "", "nor is what else came in that frame")
     c.key(typed("a"))
-    framed(v, &c)
+    framed(v, &*c)
     assert_eq(t.read(), "a")
 end the_space_that_presses_a_button_is_not_typed_into_the_field_it_moves_to
 
@@ -481,6 +534,92 @@ private focusing_buttons_does_not_push_out_what_a_field_can_undo()
     assert(c.writing(1).is_some())
 end focusing_buttons_does_not_push_out_what_a_field_can_undo
 
+// ### `on_change`, from the keyboard
+
+@test
+private a_key_that_changes_a_control_tells_it_once()
+    val heard = signal("")
+    val on = signal(false)
+    val slid = signal(false)
+    val at = signal(0)
+    val bool_said = (b: bool) -> heard.set(heard.read() + s"[$b]")
+    val int_said = (n: int) -> heard.set(heard.read() + s"[$n]")
+    val v = column([checkbox(on, "a", on_change = bool_said, id = 1), switch(slid, on_change = bool_said, id = 2),
+                    radio(at, 5, "r", on_change = int_said, id = 3),
+                    radio_group(["x", "y", "z"], at, on_change = int_said, id = 4)], 8)
+    var c = recorder()
+
+    framed(v, &c)
+
+    for id in 1..2
+        c.take_focus(id)
+        heard.set("")
+        c.key(typed(" "))
+        framed(v, &c)
+        assert_eq(heard.read(), "[true]", s"Space on $id")
+        c.key(press(Key.Enter))
+        framed(v, &c)
+        framed(v, &c)
+        assert_eq(heard.read(), "[true][false]", s"Enter on $id")
+
+    heard.set("")
+    c.take_focus(3)
+    c.key(typed(" "))
+    framed(v, &c)
+    c.key(press(Key.Enter))
+    framed(v, &c)
+    assert_eq(heard.read(), "[5]", "the chosen option chosen again is no change")
+
+    heard.set("")
+    at.set(1)
+    c.take_focus(4)
+    framed(v, &c)
+    c.key(typed(" "))
+    framed(v, &c)
+    assert_eq(heard.read(), "", "nor is the program's own, or having the keyboard")
+    c.key(press(Key.Down))
+    framed(v, &c)
+    framed(v, &c)
+    assert_eq(heard.read(), "[2]")
+    c.key(press(Key.Down))
+    c.key(press(Key.Up))
+    framed(v, &c)
+    assert_eq(heard.read(), "[2]", "there and back in one frame is no change")
+end a_key_that_changes_a_control_tells_it_once
+
+@test
+private a_handler_that_writes_the_signal_is_what_is_left()
+    val on = signal(false)
+    val v = checkbox(on, "a", on_change = b -> on.set(false), id = 1)
+    var c = recorder()
+
+    framed(v, &c)
+    c.take_focus(1)
+    c.key(typed(" "))
+    framed(v, &c)
+    assert(!on.read())
+end a_handler_that_writes_the_signal_is_what_is_left
+
+// The rest of the frame's keys go with the one that moved the keyboard, as a field's do.
+@test
+private a_change_that_moves_the_keyboard_spends_the_keys()
+    val t = signal("")
+    val c: &Recorder = recorder()
+    val v = column([checkbox(signal(false), "a", on_change = b -> c.take_focus(9), id = 1),
+                    switch(signal(false), on_change = b -> c.take_focus(9), id = 2),
+                    radio_group(["x", "y"], signal(0), on_change = n -> c.take_focus(9), id = 3),
+                    text_field(t, 9)], 8)
+
+    framed(v, &*c)
+
+    for id in 1..3
+        c.take_focus(id)
+        c.key(if id == 3 then press(Key.Down) else typed(" "))
+        c.key(typed("x"))
+        assert_eq(framed(v, &*c), 9)
+        assert_eq(t.read(), "", s"from $id")
+end a_change_that_moves_the_keyboard_spends_the_keys
+
 // ### A radio group
 
 @test
@@ -493,13 +632,17 @@ private a_group_is_one_stop_and_the_arrows_choose()
     framed(v, &c)
     next(v, &c)
     assert_eq(next(v, &c), 2)
-    assert_eq(rings(&c), 1)
+    assert_eq(rings(&c), 2, "the chosen dot's own edge, and the ring round its option")
+
+    val first = c.dump()
+
     c.key(press(Key.Down))
     framed(v, &c)
     assert_eq(at.read(), 2)
     assert_eq(c.focus(), 2)
     framed(v, &c)
-    assert_eq(rings(&c), 1, "the ring went with it")
+    assert_eq(rings(&c), 2, "the ring went with it")
+    assert(c.dump() != first)
     c.key(press(Key.Right))
     framed(v, &c)
     assert_eq(at.read(), 0, "round the end")
@@ -698,7 +841,7 @@ private a_list_inside_a_dialog_is_walked_to_its_end()
     val off = signal(0)
     val rows = column(generate(6, i -> button("r", () -> (), id = int(i) + 1)), 0)
     val v = column([button("page", () -> (), id = 50), spacer()], 0)
-        .modal(signal(true), scroll(rows, off, 70).size(100, 70))
+        .modal(signal(true), scroll(rows, off, 70))
     var c = recorder()
 
     framed(v, &c)
@@ -836,7 +979,8 @@ private a_waiting_move_paints_no_hidden_row_and_offers_no_hidden_tap()
     framed(v, &c)
     c.focus_next()
     framed(v, &c)
-    assert_eq(c.taps.len(), taps + 1, "a fourth row is partly in now, and no more")
+    assert_eq(c.focus(), 4)
+    assert_eq(c.taps.len(), taps, "three rows again, the fourth being the last of them")
     assert(c.ops.len() < 2 * ops)
 end a_waiting_move_paints_no_hidden_row_and_offers_no_hidden_tap
 
@@ -845,7 +989,7 @@ private a_list_in_a_list_scrolls_both()
     val outer = signal(0)
     val inner = signal(0)
     val rows = column(generate(6, i -> button("r", () -> (), id = int(i) + 1)), 0)
-    val v = scroll(column([text("x").size(10, 200), scroll(rows, inner, 64), text("y").size(10, 200)], 0), outer, 100)
+    val v = scroll(column([block(200), scroll(rows, inner, 64), block(200)], 0), outer, 100)
     var c = recorder()
 
     framed(v, &c)
@@ -871,25 +1015,27 @@ end a_list_under_a_scale_is_moved_in_its_own_points
 
 // ### The snapshot
 
+private marks(v: &View, c: *Recorder, key: string) -> string = snapshot(v, c, PAGE).find(key).unwrap().marks
+
 @test
 private a_snapshot_says_which_control_is_focused_and_presses_nothing()
     val n = signal(0)
     val on = signal(true)
-    val v = column([button("go", counts(n), id = 1), checkbox(on, "c", id = 2), switch(on, id = 3)], 8)
+    val v = column([button("go", counts(n), id = 1).named("go"), checkbox(on, "c", id = 2).named("c"),
+                    switch(on, id = 3)], 8)
     var c = recorder()
-    val marks = (key: string) -> snapshot(v, &c, PAGE).find(key).unwrap().marks
 
     framed(v, &c)
-    assert_eq(marks("go"), "")
+    assert_eq(marks(v, &c, "go"), "")
     next(v, &c)
     c.key(typed(" "))
-    assert_eq(marks("go"), "focused")
+    assert_eq(marks(v, &c, "go"), "focused")
     assert_eq(n.read(), 0)
     framed(v, &c)
     assert_eq(n.read(), 1, "the key was still the frame's")
     next(v, &c)
-    assert_eq(marks("go"), "")
-    assert(marks("c").contains("focused") && marks("c").contains("checked"))
+    assert_eq(marks(v, &c, "go"), "")
+    assert(marks(v, &c, "c").contains("focused") && marks(v, &c, "c").contains("checked"))
     assert_eq(next(v, &c), 3, "and a snapshot leaves the order as it was")
     assert(snapshot(v, &c, PAGE).to_json().contains("\"focused\":true"))
 end a_snapshot_says_which_control_is_focused_and_presses_nothing

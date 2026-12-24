@@ -83,6 +83,8 @@ struct Stops
 
     // Keep the neighbours of the view that has the keyboard, while it is there to have any.
     private remember(*self, focus: int)
+        if focus == NOBODY then return
+
         val v = self.last.view()
         val n = int(v.len)
         val at = place_of(v, focus)
@@ -164,7 +166,9 @@ struct Stops
 
         val v = self.order(over)
         val n = int(v.len())
-        val found = place_of(v.view(), focus)
+
+        // Nobody is not looked for, being also what a list with more to show is written as.
+        val found = if focus == NOBODY then -1 else place_of(v.view(), focus)
 
         // **A focused view the frame did not draw may only be scrolled away**, so it is asked for before
         // it is taken to be gone.
@@ -241,6 +245,8 @@ struct Stops
             i = p.within
     end reveal
 end Stops
+
+no_stops() -> Stops = Stops()
 
 private layer_of(over: Option[*Covers]) -> int = over match
     Some(k) -> k.layer
@@ -361,6 +367,8 @@ struct Pushes
     end finish
 end Pushes
 
+no_pushes() -> Pushes = Pushes()
+
 // Is this Space or Enter, by itself or with Shift? A chord is a shortcut and presses nothing.
 private[ui] pushes(p: Press) -> bool =
     !p.ctrl && !p.alt && !p.cmd && (p.key == Key.Enter || p.key == Key.Typed(" "))
@@ -403,17 +411,27 @@ end take_if_clicked
 // Press the focused control `id` as often as this frame's keys do, stopping if that moves the keyboard.
 private[ui] push_by_key(c: *Canvas, id: int, action: &Fn() -> unit)
     val n = c.keying() match
-        Some(k) -> k.pushed(id)
+        Some(k) -> k.pushes.taken(id)
         None -> 0
 
     for i in 0..<n
         if c.focus() == id then action()
+
+    // As a field's: the key that moved the keyboard on is not the next view's too.
+    if c.focus() != id then c.keys_spent()
 end push_by_key
 
-// How far this frame's arrows move the focused group `id`.
-private[ui] arrows_here(c: *Canvas, id: int) -> int = c.keying() match
-    Some(k) -> k.arrows(id)
-    None -> 0
+// Move the choice of the focused group `id` as far as this frame's arrows do.
+private[ui] choose_by_key(c: *Canvas, id: int, g: &Group)
+    // What Space chose may have moved the keyboard, and the arrows are then nobody's.
+    if c.focus() != id then return
+
+    c.keying() match
+        Some(k) -> g.move(k.arrows(id))
+        None -> ()
+
+    if c.focus() != id then c.keys_spent()
+end choose_by_key
 
 // Paint a focused control's face, looking pressed for as long as a key holds it down.
 private[ui] paint_held(c: *Canvas, id: int, face: &View, r: Rect)
@@ -438,6 +456,7 @@ struct Group
     chosen: &Signal[int]
     at: int
     count: int
+    on_change: &Fn(int) -> unit
 
     stands(&self) -> bool
         val now = self.chosen.read()
@@ -449,7 +468,10 @@ struct Group
     move(&self, by: int)
         val to = ((self.at + by) % self.count + self.count) % self.count
 
-        if by != 0 && to != self.chosen.read() then self.chosen.set(to)
+        if by != 0 && to != self.chosen.read()
+            self.chosen.set(to)
+            (self.on_change)(to)
+    end move
 end Group
 
 // The ring that says a control has the keyboard: the field's border, two points of the primary colour.

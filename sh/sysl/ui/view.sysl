@@ -576,7 +576,7 @@ impl View for Tappable
             push_by_key(c, id, self.action)
 
             self.group match
-                Some(g) -> g.move(arrows_here(c, id))
+                Some(g) -> choose_by_key(c, id, g)
                 None -> ()
 
         // **The region is registered before the child paints, because the hit list is last-wins**: a

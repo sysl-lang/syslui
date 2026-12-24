@@ -27,11 +27,11 @@ import sysl.math.Float
 //     section("Shapes", shapes, column([cube_tile, sphere_tile], 4))
 //
 // A snapshot calls it `section`, labelled with the title and marked `expanded` while open, and a
-// click on it toggles the signal.
-section(title: string, open: &Signal[bool], body: &View) -> &View
+// click on it toggles the signal, then calls `on_change` with whether it is open now.
+section(title: string, open: &Signal[bool], body: &View, on_change: &Fn(bool) -> unit = b -> ()) -> &View
     val on = open.read()
     val head = Tappable(reactive((i, t) -> header_row(t, title, on, i)),
-                        () -> open.set(!open.read()), "section", false)
+                        flipping(open, on_change), "section", false)
 
     if on then column([head, body], 0) else head
 end section

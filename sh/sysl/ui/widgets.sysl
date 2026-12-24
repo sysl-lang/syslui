@@ -22,6 +22,10 @@ import sysl.seq.{Sequence, generate}
 // `c.hit(r, () -> on.set(!on.read()))` inside `paint` would allocate a box every frame per widget,
 // which is exactly the churn card 0203 was filed to measure; making it in the constructor and
 // storing it costs one field and turns a per-frame allocation into a per-rebuild one.
+//
+// **A control that writes a signal takes an `on_change`**, called with the new value once the signal holds
+// it, when the user changed it and never when the program did. A handler may write the signal itself. It is
+// not called where the value stays what it was: the chosen option tapped again, a slider held still.
 
 // The sizes, which a theme would own.
 //
@@ -142,8 +146,16 @@ impl View for Switch
     end paint
 
 // A switch bound to a boolean the application owns. An `id` lets the keyboard reach it, as a button's does.
-switch(on: &Signal[bool], role: Role = Role.Primary, id: int = NOBODY) -> &View =
-    Switch(on, role, () -> on.set(!on.read()), id)
+switch(on: &Signal[bool], role: Role = Role.Primary, on_change: &Fn(bool) -> unit = b -> (),
+       id: int = NOBODY) -> &View =
+    Switch(on, role, flipping(on, on_change), id)
+
+// What a tap on a switch, a checkbox or a section's header does.
+private[ui] flipping(on: &Signal[bool], on_change: &Fn(bool) -> unit) -> &Fn() -> unit = () ->
+    val now = !on.read()
+
+    on.set(now)
+    on_change(now)
 
 // ## The checkbox
 
@@ -194,10 +206,10 @@ impl View for Box
 // wrapping a container wrapping a state-dependent leaf, and no widget had to be told about another.
 //
 // An `id` lets the keyboard reach it, as a button's does, with the ring round the whole row.
-checkbox(on: &Signal[bool], label: string, role: Role = Role.Primary, id: int = NOBODY) -> &View
-    val flip: &Fn() -> unit = () -> on.set(!on.read())
-
-    Tappable(reactive((i, t) -> row([Box(on, role, i), text(label)], 8)), flip, "checkbox", false, id)
+checkbox(on: &Signal[bool], label: string, role: Role = Role.Primary,
+         on_change: &Fn(bool) -> unit = b -> (), id: int = NOBODY) -> &View =
+    Tappable(reactive((i, t) -> row([Box(on, role, i), text(label)], 8)), flipping(on, on_change),
+             "checkbox", false, id)
 
 // ## The radio button
 
@@ -259,12 +271,16 @@ impl View for Dot
 //
 // An `id` lets the keyboard reach this one option, which Space and Enter then choose. **The arrows are a
 // group's and not an option's**, since an option on its own does not know what the others are.
-radio(chosen: &Signal[int], at: int, label: string, role: Role = Role.Primary, id: int = NOBODY) -> &View =
-    option_of(chosen, at, label, role, id, None)
+radio(chosen: &Signal[int], at: int, label: string, role: Role = Role.Primary,
+      on_change: &Fn(int) -> unit = n -> (), id: int = NOBODY) -> &View =
+    option_of(chosen, at, label, role, on_change, id, None)
 
-private option_of(chosen: &Signal[int], at: int, label: string, role: Role, id: int,
-                  group: Option[&Group]) -> &View
-    val pick: &Fn() -> unit = () -> if chosen.read() != at then chosen.set(at)
+private option_of(chosen: &Signal[int], at: int, label: string, role: Role, on_change: &Fn(int) -> unit,
+                  id: int, group: Option[&Group]) -> &View
+    val pick: &Fn() -> unit = () ->
+        if chosen.read() != at
+            chosen.set(at)
+            on_change(at)
 
     Tappable(reactive((i, t) -> row([Dot(chosen, at, role, i), text(label)], 8)), pick, "radio", false, id, false,
              group)
@@ -281,9 +297,9 @@ end option_of
 // **One `id` for the group**, and the keyboard goes to whichever option is chosen: an arrow chooses the
 // next or the one before, wrapping round, and `focus_next` leaves the group in one step.
 radio_group(labels: []const string, chosen: &Signal[int], role: Role = Role.Primary,
-            spacing: int = 6, id: int = NOBODY) -> &View =
-    column(generate(labels.len, i -> option_of(chosen, int(i), labels[i], role, id,
-                                               Some(Group(chosen, int(i), int(labels.len))))), spacing)
+            spacing: int = 6, on_change: &Fn(int) -> unit = n -> (), id: int = NOBODY) -> &View =
+    column(generate(labels.len, i -> option_of(chosen, int(i), labels[i], role, on_change, id,
+                                               Some(Group(chosen, int(i), int(labels.len), on_change)))), spacing)
 
 // ## The slider
 
@@ -329,6 +345,8 @@ struct Slider[T: Eq + PartialOrd]
     // whatever is behind, so the region is claimed with an action that does nothing.
     grab: &Fn() -> unit
 
+    on_change: &Fn(T) -> unit
+
     // The value `d` past `lo` lands on: the nearest whole number of steps, never past either end.
     //
     // **A step that does not divide the range leaves `hi` unreachable**, the last value being the
@@ -366,7 +384,10 @@ struct Slider[T: Eq + PartialOrd]
     private unit(self) -> real =
         if self.grid() > 0.0 then self.grid() else (real(self.hi) - real(self.lo)) / 100.0
 
-    private put(self, want: T) = if want != self.value.read() then self.value.set(want)
+    private put(self, want: T)
+        if want != self.value.read()
+            self.value.set(want)
+            (self.on_change)(want)
 
 impl[T: Eq + PartialOrd] View for Slider[T]
     measure(&self, c: *Canvas, avail: Size) -> Size = Size(self.width, KNOB)
@@ -408,6 +429,9 @@ impl[T: Eq + PartialOrd] View for Slider[T]
                     Key.End -> self.put(self.snap(span))
                     _ -> ()
 
+            // As a field's: the key that moved the keyboard on is not the next view's too.
+            if c.focus() != self.id then c.keys_spent()
+
         val v = self.value.read()
         val clamped = if v < self.lo then self.lo elif v > self.hi then self.hi else v
 
@@ -437,10 +461,12 @@ impl[T: Eq + PartialOrd] View for Slider[T]
 // `real` alike: `slider(volume, 0, 100, 260)`, `slider(gain, 0.0, 1.0, 260)`,
 // `slider(cutoff, 20.0, 2000.0, 260, step = 10.0)`. A step of zero, the default, is the finest grid
 // `T` holds: an `int` slider moves by whole numbers and a `real` one moves continuously. Give it an `id` and arrows, Home and End move it once
-// it has been tapped.
+// it has been tapped. `on_change` is called for each value a drag passes through and for each key. While
+// the pointer is held the value is where the pointer is, so a handler that writes another is asked again
+// each frame.
 slider[T: Eq + PartialOrd + Zero](value: &Signal[T], lo: T, hi: T, width: int, step: T = T.zero(),
-               role: Role = Role.Primary, id: int = NOBODY) -> &View =
-    Slider(value, lo, hi, width, step, id, role, () -> ())
+               role: Role = Role.Primary, id: int = NOBODY, on_change: &Fn(T) -> unit = v -> ()) -> &View =
+    Slider(value, lo, hi, width, step, id, role, () -> (), on_change)
 
 // ## The two that take no input
 

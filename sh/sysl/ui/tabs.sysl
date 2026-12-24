@@ -24,14 +24,18 @@ import sysl.buf.{Buf, buf}
 //             0 -> details_panel()
 //             1 -> history_panel()
 //             _ -> notes_panel())
-tabs(labels: []const string, chosen: &Signal[int], body: &Fn(int) -> &View) -> &View
+//
+// `on_change` is called with the tab the user went to, after `chosen` holds it, and not for a tap on the one
+// that was already chosen.
+tabs(labels: []const string, chosen: &Signal[int], body: &Fn(int) -> &View,
+     on_change: &Fn(int) -> unit = n -> ()) -> &View
     var bar: Buf[&View] = buf()
 
     val at = chosen.read()
     val safe = if at < 0 || at >= int(labels.len) then 0 else at
 
     for i in 0..<labels.len
-        bar.push(tab_header(labels[i], int(i), int(i) == safe, chosen))
+        bar.push(tab_header(labels[i], int(i), int(i) == safe, chosen, on_change))
 
     // **The row ends with a flexible gap**, so the headers sit at the left rather than being spread
     // across the width -- a `Row` gives each child what it measured to and the spacer takes the
@@ -62,8 +66,16 @@ end tabs
 //
 // The hover is the opposite and is read while painting, because it is not application state and
 // there is nothing to be out of step with.
-private tab_header(label: string, at: int, on: bool, chosen: &Signal[int]) -> &View =
-    Tappable(reactive((i, t) -> header_face(t, label, on, i)), () -> chosen.set(at), "tab", on)
+private tab_header(label: string, at: int, on: bool, chosen: &Signal[int],
+                   on_change: &Fn(int) -> unit) -> &View
+    val pick: &Fn() -> unit = () ->
+        val moved = chosen.read() != at
+
+        chosen.set(at)
+        if moved then on_change(at)
+
+    Tappable(reactive((i, t) -> header_face(t, label, on, i)), pick, "tab", on)
+end tab_header
 
 private header_face(t: Theme, label: string, on: bool, i: Interaction) -> &View
     // The chosen one is full strength; the others are mixed toward the panel and come back toward

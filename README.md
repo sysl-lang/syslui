@@ -186,6 +186,22 @@ as a progress bar's fill does, so a jittery measurement reads as a needle settli
 `success` colour while the *reading* is inside the band, edges included, and the role's colour
 outside it. A reading past either end pins to that end, and one that is not a number draws no needle.
 
+### Told of a change by the user
+
+`switch`, `checkbox`, `radio`, `radio_group`, `slider`, `tabs`, `section`, `text_field` and `text_area`
+each take an `on_change`, called with the new value after the user changed it:
+
+```
+checkbox(grid, "Grid", on_change = on -> save("grid", on))
+slider(volume, 0, 100, 260, on_change = v -> player.volume(v))
+```
+
+**It is never called for a value the program wrote**, which is what tells it from watching the signal: a
+handler that writes the signal does not call itself. The signal holds the new value by the time it is
+called, and it is not called where the value stays what it was, as when the chosen option is tapped again.
+A slider calls it for each value a drag passes through; while the pointer is held the value is where the
+pointer is, so a handler that writes another is asked again each frame. It defaults to doing nothing.
+
 ## Theming
 
 A `Theme` is a palette and a handful of metrics: six role colours, a text colour for labels on filled
@@ -813,7 +829,13 @@ a joined emoji, and Backspace takes either whole. A move goes past whatever is b
 
 **The canvas keeps what a field remembers**, its scroll, its caret and its edits, by the field's id
 (`writing.sysl`), so a field scrolled out of sight finds them again. The text is still the application's: a
-signal written from outside is a text with nothing to undo.
+signal written from outside is a text with nothing to undo, until it is again the one the edits led to.
+
+**The caret follows a text the program sets** in a field that has the keyboard: one at the end is at the end
+of the new text, one inside keeps its place or goes to the end of a text too short for it. All of the text
+selected is all of the new one, and a selection of less is dropped. An area without the keyboard finds its
+caret by the same rule when it is given it back. A program that wants the caret elsewhere sets the text and
+says so before the next frame: `c.edit(Selection(n, n))`.
 
 **A frame loop owes a field two things.** `c.board.share_clipboard(read, write)`, once, or what a field
 copies stays in the window; and `c.draw_on(vg)` when a resized window has a new surface, rather than a new
@@ -829,9 +851,88 @@ text_area(notes, id = 2, on_escape = () -> close())
 **Enter calls `on_enter` and Escape `on_escape`, after the frame's typing has been written**, so a
 handler reading the signal sees the digit typed in the same frame as the Enter. Neither key changes
 the text and the field keeps the keyboard: staying focused after a submit, or putting the old text
-back after a cancel, is the application's line to write. In an area Enter stays a newline, so it has
+back after a cancel, is the application's line to write. A handler that moves the keyboard to another
+field does not hand it the frame's keys, so an Enter that goes on to an area is not a newline there. In an area Enter stays a newline, so it has
 only `on_escape`. Both default to doing nothing, which is what the keys did before. A frame that was a
 press in the field ignores its keys, Enter among them, as it always ignored the letters.
+
+### Told of an edit
+
+```
+text_field(amount, id = 1, on_change = s -> amount.set(digits_of(s)))
+text_area(notes, id = 2, on_change = s -> autosave(s))
+```
+
+**`on_change` is called with the new text after the user changed it**: typing, a paste, a cut, a delete, an
+undo or a redo. It is never called for a text the program set, so a handler may write the signal, empty it
+or take the field away. What it writes is what that frame draws, so a letter it refuses is never seen, and
+the caret follows by the rule above for a text the program sets.
+
+The keys of one frame are one change, told once with the text they led to, and before the frame's
+`on_enter` or `on_escape`. Keys that leave the text as it was, a caret moved or a letter typed over itself,
+are no change. A handler that moves the keyboard on, as from digit to digit of a code, does not hand the
+next field the key that did it.
+
+**Text composed with an input method is told when it is committed**, as one change however many characters
+it is; what is still being composed is not in the text, and nothing is called for it.
+
+### Buttons and the rest from the keyboard
+
+**An `id` lets the keyboard reach a `button`, `button_with`, `checkbox`, `switch`, `radio` or `radio_group`**,
+as it does a slider. Without one a control takes no keys and is drawn exactly as before. The ids are the
+window's, shared with its fields, so each must be different.
+
+```
+text_field(name, id = 1)
+checkbox(news, "Send me news", id = 2)
+radio_group(["Monthly", "Yearly"], plan, id = 3)
+button("Save", save, id = 4)
+```
+
+Space and Enter press the one that has the keyboard, once for each time the key goes down, and it looks
+pressed while the key is held. A ring says which it is: the border a focused field has. In a `radio_group`
+the arrows choose, wrapping round, and the whole group is one place to the keyboard; a `radio` on its own
+does not know its siblings, so each has its own `id` and the arrows do nothing. `on_change` is called for a
+key as for a tap.
+
+**`c.focus_next()` and `c.focus_previous()` move the keyboard** through the views with an id, in the order
+the last frame drew them: fields, editors and sliders too, wrapping round, passing over a disabled button,
+and scrolling the new one into sight. **Tab does nothing by itself**, because an editor types it and a
+terminal sends it, so a program that wants it says so, from a view at the root of its window:
+
+```
+paint(&self, c: *Canvas, r: Rect)
+    var tabbed = false
+
+    for p in c.keys()
+        if p.key == Key.Tab
+            tabbed = true
+            if p.shift then c.focus_previous() else c.focus_next()
+
+    if tabbed then c.keys_spent()
+
+    self.child.paint(c, r)
+```
+
+`keys_spent` keeps the Tab from the view it moved to, where a code editor would type it.
+
+- **A list draws only what shows**, so when the next view may be one it has scrolled away the move is made
+  at the start of the next `render`, which asks the whole tree first. `c.focus()` answers the old one until
+  then, and `due()` asks for that frame.
+- **A dialog keeps the keyboard inside it**: what the pointer cannot reach under an overlay is passed over,
+  and a button left focused under one is not pressed. Closing it gives the keyboard back to nobody in
+  particular; `c.take_focus(id)` is the program's to call.
+- **A click on a control with an id gives it the keyboard.** Every press already takes it from whoever had
+  it, so the choice is between the control and nobody, and nobody would send the next Tab back to the top of
+  the window. A control with no id leaves nobody with it, as it always has.
+- **A focused view that goes leaves its place behind**, and the next move goes to its neighbour. Of two views
+  given one id only the first is pressed.
+- **A key is for whoever had the keyboard when the frame began**, so an Enter that submits a field and moves
+  on to a button does not press the button.
+
+**What a frame loop owes**: `c.key_up(k)` when a key comes up, Space being `Key.Typed(" ")`. It is how a
+repeat is told from a second press and when the pressed look ends. In a loop that never says it, every
+repeat of a held key is a press and the look lasts one frame.
 
 ### The keys and the four modifiers (since 0.1.16)
 
@@ -1249,6 +1350,7 @@ catches it is a `sysl build-c` of something that uses the toolkit, which is what
 - `sh/sysl/ui/select.sysl` — selecting a run of text with the pointer
 - `sh/sysl/ui/image.sysl` — `Image`, the three fits, and the one drawing operation that is not a rectangle
 - `sh/sysl/ui/key.sysl` — `Key`, `Press`, and the focus the canvas keeps
+- `sh/sysl/ui/stops.sysl` — where the focus can go next, and the keys that press a control
 - `sh/sysl/ui/edit.sysl` — what a key does to a string and a caret, as a pure function
 - `sh/sysl/ui/writing.sysl` — what a field remembers between frames: its scroll, its caret, its undo
 - `sh/sysl/ui/field.sysl` — `text_field` and `text_area`: the geometry left over
