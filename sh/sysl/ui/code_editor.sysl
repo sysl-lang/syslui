@@ -388,7 +388,7 @@ struct Editor
     private frame(*self, c: *Canvas, r: Rect)
         if c.tapped(r) then c.take_focus(self.id)
 
-        stop_here(c, self.id, r)
+        stop_here(c, self.id, r, true)
 
         val mine = c.focus() == self.id
         val look = c.theme()

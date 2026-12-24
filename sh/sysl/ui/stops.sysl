@@ -19,12 +19,13 @@ import sysl.buf.{Buf, buf}
 
 // One place the keyboard can go: whose it is, where it landed, the overlay layer it was painted in, and
 // the scrolling list it is inside, `-1` for none. **An id of `NOBODY` is not a view but a list saying
-// it has more in this direction than it drew.**
+// it has more in this direction than it drew.** `text` is a view that is typed into, not a control.
 struct Stop
     id: int
     r: Rect
     layer: int
     within: int
+    text: bool = false
 
 // A scrolling list as it was painted: what moves it and how far that may go, where it was then, its
 // window on the surface, how many surface points one of its own is, and the list around it.
@@ -55,6 +56,7 @@ struct Stops
     private seen: int = NOBODY
     private before: int = NOBODY
     private after: int = NOBODY
+    private text: bool = false
 
     // Moves waiting for the next `render` to ask the whole tree, forwards less backwards.
     wanted: int = 0
@@ -94,6 +96,7 @@ struct Stops
         val layer = v[usize(at)].layer
 
         self.seen = focus
+        self.text = v[usize(at)].text
         self.before = NOBODY
         self.after = NOBODY
 
@@ -110,6 +113,10 @@ struct Stops
             i += 1
     end remember
 
+    // Is `focus` a control, pressed or slid rather than typed into? **One scrolled out of sight still is**, and
+    // a view this has never heard of is taken to be typed into.
+    control(*self, focus: int) -> bool = focus != NOBODY && focus == self.seen && !self.text
+
     // Remember the same neighbours as `o`, for the asking that answers for it.
     seen_as(*self, o: *Stops)
         self.seen = o.seen
@@ -119,8 +126,8 @@ struct Stops
     // The view `id`, painted at `r` on the surface, can have the keyboard. **Answers whether it does**,
     // which a view under a dialog does not, and of two views given one id only the first drawn does --
     // so one key never presses two buttons.
-    add(*self, over: Option[*Covers], id: int, r: Rect, focus: int) -> bool
-        val s = Stop(id, r, layer_of(over), self.inside)
+    add(*self, over: Option[*Covers], id: int, r: Rect, focus: int, text: bool) -> bool
+        val s = Stop(id, r, layer_of(over), self.inside, text)
         var mine = id == focus && reachable(over, s, self.next_panes.view(), self.window)
 
         if mine
@@ -339,8 +346,10 @@ struct Pushes
 
         if id != self.owner || n == 0 then return 0
 
-        self.id = id
         self.by_space = self.fresh.view()[n - 1]
+
+        // **A key already up again holds nothing down**: both may come between two frames.
+        self.id = if (if self.by_space then self.space else self.enter) then id else NOBODY
         self.fresh = buf()
         int(n)
     end taken
@@ -382,12 +391,12 @@ private[ui] arrow(p: Press) -> int =
         _ -> 0
 
 // A view that can have the keyboard is painting at `r`: does it have it? Of the views under a dialog
-// none does, nor does one with no id.
-private[ui] stop_here(c: *Canvas, id: int, r: Rect) -> bool
+// none does, nor does one with no id. `text` is a view that is typed into.
+private[ui] stop_here(c: *Canvas, id: int, r: Rect, text: bool = false) -> bool
     if id == NOBODY || !c.visible(r) then return false
 
     c.keying() match
-        Some(k) -> k.stops.add(c.covering(), id, c.transform().rect(r), c.focus())
+        Some(k) -> k.stops.add(c.covering(), id, c.transform().rect(r), c.focus(), text)
         None -> false
 end stop_here
 
@@ -474,10 +483,11 @@ struct Group
     end move
 end Group
 
-// The ring that says a control has the keyboard: the field's border, two points of the primary colour.
-private[ui] ring(c: *Canvas, r: Rect, radius: int) = c.stroke(r, c.theme().primary, 2, radius)
+// The ring that says a control has the keyboard: two points wide, in the theme's colour for it.
+private[ui] ring(c: *Canvas, r: Rect, radius: int) = c.stroke(r, c.theme().ring(), 2, radius)
 
-// How far outside a control with no edge of its own the ring is drawn, which leaves a point between.
+// How far outside a control the ring is drawn where it cannot take the place of its edge, which leaves a
+// point between.
 private[ui] const RING_OUT: int = 3
 
 private[ui] grown(r: Rect, n: int) -> Rect = Rect(r.x - n, r.y - n, r.w + 2 * n, r.h + 2 * n)

@@ -250,6 +250,10 @@ struct Keyboard
     // that has just taken the keyboard from the view that asked ends it at once.
     metas(*self) -> bool = self.meta != NOBODY && self.meta == self.focus
 
+    // Does a control have the keyboard, a button or a slider, which no text is typed into? **What a frame loop
+    // asks before it opens an on-screen keyboard or an input method.** It speaks for the last frame.
+    on_control(*self) -> bool = self.stops.control(self.focus)
+
     // The window reported a key.
     press(*self, p: Press)
         self.presses.push(p)
@@ -350,6 +354,9 @@ struct Keyboard
     // a press with Shift held extends from. **Nor is one that went to another view and came back in the
     // same frame**, which is what an `on_blur` that takes the keyboard back does.
     take(*self, id: int)
+        // A move still waiting was asked for before this, which is the later word.
+        self.stops.wanted = 0
+
         if self.focus != id
             self.focus = id
             self.kill = self.kill.ended()
