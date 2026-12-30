@@ -1950,6 +1950,8 @@ private a_drag_that_has_left_the_bar_keeps_scrolling()
     // Released: the grab ends, and a move afterwards does nothing.
     val settled = offset.read()
 
+    c.point(-200, 90, false)
+    list.paint(&c, Rect(0, 0, 100, 100))
     c.point(-200, 10, false)
     list.paint(&c, Rect(0, 0, 100, 100))
 

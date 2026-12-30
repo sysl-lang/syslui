@@ -44,10 +44,14 @@ enum HitAction
 struct Hits
     items: Buf[Hit]
 
+    // Which of this frame's regions are dragged on as well as tapped.
+    drags: Buf[Rect] = buf()
+
     // Forget the previous frame. A backend calls this before painting, not after: the record has to
     // outlive the frame it describes, because the click that consults it arrives later.
     reset(*self)
         self.items = buf()
+        self.drags = buf()
 
     add(*self, r: Rect, action: &Fn() -> unit)
         self.items.push(Hit(r, HitAction.Plain(action)))
@@ -98,11 +102,75 @@ struct Hits
         false
     end release
 
+    draggable(*self, r: Rect) = self.drags.push(r)
+
+    // The topmost region holding this point, answered as an empty one unless it is dragged on.
+    topmost(*self, x: int, y: int) -> Option[Rect]
+        val v = self.items.view()
+        var i = v.len
+
+        while i > 0
+            i -= 1
+
+            if v[i].r.holds(x, y)
+                for d in self.drags.view()
+                    if d == v[i].r then return Some(d)
+
+                return Some(Rect(0, 0, 0, 0))
+
+        None
+    end topmost
+
     // How many regions this frame offered -- what a measurement counts and a test asserts.
     len(*self) -> usize = self.items.view().len
 end Hits
 
 hits() -> Hits = Hits(buf())
+
+// A release that no paint has been shown: where the press went down and came up, and who held it.
+struct Released
+    held: bool
+    at: Rect
+    slot: int
+    began: (int, int)
+    end: (int, int)
+
+    // The highest overlay over where the press began. See `Covers.admits`.
+    under: int
+
+    // The owner's `anchor`, and whether it was panning and how far it had not been told of.
+    anchor: int
+    panning: bool
+    rest: (int, int)
+
+    // The topmost region the last frame offered where the press began, empty if that region is not
+    // one a drag is taken on.
+    over: Option[Rect]
+
+    taken: bool = false
+end Released
+
+// The end of a press as the view it belongs to is told of it, in the view's own coordinates: where it
+// went down and came up, whether the view held it, its `anchor`, and for a pan how far is left to go.
+struct LetGo derives Eq
+    began: (int, int)
+    end: (int, int)
+    held: bool
+    anchor: int
+    panning: bool
+    rest: (int, int)
+end LetGo
+
+// `Canvas.dropped` for a canvas holding `g`, drawing `placed` under `t`.
+let_go_of(g: *Grab, covers: *Covers, t: Transform, placed: Rect, slot: int, fresh: bool) -> Option[LetGo]
+    g.released(covers, placed, slot, fresh) match
+        Some(u) ->
+            val (ex, ey) = u.end
+
+            Some(LetGo(t.back(u.began.0, u.began.1), t.back(ex, ey), u.held, u.anchor, u.panning,
+                       t.travel(ex, ey, u.rest.0, u.rest.1)))
+        None -> None
+end let_go_of
 
 // Who owns the pointer while it is held down.
 //
@@ -172,11 +240,23 @@ struct Grab
     spun: bool = false
     still: real = 0.0
 
+    // Where the pointer was when the owner last asked, and the releases since the last frame ended
+    // that some view has still to be shown.
+    seen_x: int = 0
+    seen_y: int = 0
+    ups: Buf[Released] = buf()
+
     // Told by the frame loop, through the canvas's `point`, once a frame.
     //
     // **The release is what ends a grab**, not the pointer leaving anything -- which is the entire
     // difference between this and asking `pressed` every frame.
-    moved(*self, x: int, y: int, down: bool)
+    moved(*self, x: int, y: int, down: bool, over: Option[Rect] = None)
+        // An owner that has seen the pointer where it let go has nothing left to be told.
+        if !down && self.down && !(self.held && x == self.seen_x && y == self.seen_y)
+            self.ups.push(Released(self.held, self.at, self.slot, (self.began_x, self.began_y), (x, y),
+                                   self.under, self.anchor, self.dragging,
+                                   (x - self.last_x, y - self.last_y), over))
+
         if down && !self.down
             self.began_x = x
             self.began_y = y
@@ -200,12 +280,18 @@ struct Grab
     claim(*self, r: Rect, slot: int) -> bool
         if !self.down then return false
 
-        if self.held then return self.at == r && self.slot == slot
+        if self.held
+            if self.at != r || self.slot != slot then return false
+
+            self.see()
+
+            return true
 
         if r.holds(self.began_x, self.began_y)
             self.held = true
             self.at = r
             self.slot = slot
+            self.see()
 
             return true
 
@@ -215,7 +301,47 @@ struct Grab
     // Is the press that is down this moment already `r`'s, under `slot`? Asks and claims nothing,
     // which is what a thing whose rectangle moves as it is dragged needs: it cannot tell a drag it
     // began from a press it never saw by claiming again.
-    owns(*self, r: Rect, slot: int) -> bool = self.down && self.held && self.at == r && self.slot == slot
+    owns(*self, r: Rect, slot: int) -> bool
+        if !(self.down && self.held && self.at == r && self.slot == slot) then return false
+
+        self.see()
+
+        true
+    end owns
+
+    private see(*self)
+        self.seen_x = self.x
+        self.seen_y = self.y
+
+    // The release `r` has to be shown under `slot`, once. It is `r`'s if `r` held the pointer; with
+    // `fresh`, also if nothing did, the press began in `r`, and no other region was offered there.
+    released(*self, covers: *Covers, r: Rect, slot: int, fresh: bool) -> Option[Released]
+        val v = self.ups.view()
+        var i = v.len
+        var found: Option[Released] = None
+        var any = false
+
+        while i > 0
+            i -= 1
+
+            val u = v[i]
+            val mine =
+                if u.held then u.at == r && u.slot == slot
+                else
+                    fresh && r.holds(u.began.0, u.began.1) && (u.over match
+                        Some(o) -> o.holds(r.x, r.y) && o.holds(r.right() - 1, r.y + r.h - 1)
+                        None -> true)
+
+            // Under an overlay raised over where the press began, it is not this layer's.
+            if mine && !u.taken && covers.lets(u.began.0, u.began.1, u.under)
+                self.ups[i].taken = true
+
+                if !any then found = Some(u)
+
+                any = true
+
+        found
+    end released
 
     // How far the pointer has come since `r` was last told, once the press is `r`'s drag.
     //
@@ -248,6 +374,7 @@ struct Grab
 
         val moved = (self.x - self.last_x, self.y - self.last_y)
 
+        self.see()
         self.last_x = self.x
         self.last_y = self.y
         moved
@@ -304,11 +431,16 @@ struct Grab
     // The frame is over: the turn nothing was under the pointer to take is gone, and only the
     // fraction a glide is building up survives.
     settle(*self)
+        self.forget_ups()
         self.wheel_x = if self.spent then 0.0 else self.wheel_x - real(int(self.wheel_x))
         self.wheel_y = if self.spent then 0.0 else self.wheel_y - real(int(self.wheel_y))
         self.left_x = 0
         self.left_y = 0
     end settle
+
+    // What no view asked about in the frame after it is nobody's.
+    forget_ups(*self)
+        if self.ups.view().len > 0 then self.ups = buf()
 
     // The turn a list at its end left, if the pointer is inside `r`, taking it.
     left(*self, r: Rect) -> (int, int)
@@ -407,6 +539,8 @@ struct Chord
     settle(*self)
         self.struck_secondary = false
         self.struck_middle = false
+        self.secondary.forget_ups()
+        self.middle.forget_ups()
 
     let_go(*self, x: int, y: int, b: PointerButton) = self.of(b).moved(x, y, false)
 

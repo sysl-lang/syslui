@@ -117,7 +117,7 @@ struct PlutoCanvas
         self.px = x
         self.py = y
         self.down = down
-        self.hold.moved(x, y, down)
+        self.hold.moved(x, y, down, self.taps.topmost(self.hold.began_x, self.hold.began_y))
         self.board.moved(x, y, down)
         self.chord.moved(x, y)
     end point
@@ -361,6 +361,11 @@ impl Canvas for PlutoCanvas
 
     override grab(*self, r: Rect, slot: int) -> bool =
         self.covers.admits(&self.hold) && self.hold.claim(self.placed(r), slot)
+
+    override draggable(*self, r: Rect) = self.taps.draggable(self.placed(r))
+
+    override dropped(*self, r: Rect, slot: int, fresh: bool) -> Option[LetGo] =
+        let_go_of(&self.hold, &self.covers, self.xforms.now(), self.placed(r), slot, fresh)
 
     override anchor(*self) -> int = self.hold.anchor
 

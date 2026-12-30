@@ -49,8 +49,19 @@ struct Scroll
         val thumb = if ideal < MIN_THUMB then MIN_THUMB else ideal
         val travel = track.h - thumb
 
-        if c.grab(track, BAR_GRAB) && travel > 0
-            val (_, py) = c.pointer()
+        val dragged = c.grab(track, BAR_GRAB)
+        val dropped = c.dropped(track, BAR_GRAB, true)
+
+        // Where the pointer holds the thumb, or where it let go unseen.
+        val pulled =
+            if dragged then Some(c.pointer().1)
+            else
+                dropped match
+                    Some(d) -> Some(d.end.1)
+                    None -> None
+
+        if travel > 0 && pulled != None
+            val py = pulled.unwrap()
 
             // The thumb is grabbed by its middle, so it lands where the pointer is rather than
             // jumping its own height away from it.
@@ -90,7 +101,13 @@ struct Scroll
     // the first frame, and a slider that a quick thumb turns into a scroll is the worse defect.
     private follow(&self, c: *Canvas, window: Rect, content: int)
         val span = content - window.h
-        val (_, dy) = c.drag(window, DRAG_GRAB, SIDEWAYS, SLOP)
+        var (_, dy) = c.drag(window, DRAG_GRAB, SIDEWAYS, SLOP)
+
+        // A pan goes the whole way to where it let go.
+        c.dropped(window, DRAG_GRAB, false) match
+            Some(d) if d.panning -> dy += d.rest.1
+            _ -> ()
+
         val (lx, ly) = c.wheel_left(window)
         val (wx, wy) = c.wheel(window)
 

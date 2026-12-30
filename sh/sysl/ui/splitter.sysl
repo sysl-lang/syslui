@@ -258,6 +258,22 @@ struct Split
 
                         if now != s.read() then s.set(now)
 
+                // Where a drag let go unseen: one the strip held, or one that came and went unheld.
+                val own = c.dropped(sw, SPLIT_SLOT, false)
+                val flung = c.dropped(hr, SPLIT_SLOT, true)
+                val last = if own != None then own else flung
+
+                last match
+                    Some(u) ->
+                        val moved = if self.vertical then u.end.1 - u.began.1 else u.end.0 - u.began.0
+
+                        if u.held || moved.abs() > GRAB_SLOP
+                            val from = if u.held then u.anchor else asked(v[k])
+                            val now = limited(v, avail, k, from + (if k == d then moved else -moved))
+
+                            if now != s.read() then s.set(now)
+                    None -> ()
+
                 if c.tapped(hr) && c.tap_count() == 2
                     val now = limited(v, avail, k, v[k].reset)
 

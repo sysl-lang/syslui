@@ -154,6 +154,7 @@ impl View for Field
         else run(c, w, inner, shown.text, shown.sel, mine)
 
         c.unclip()
+        c.draggable(r)
         c.hit(r, self.grab)
 
         noted match
@@ -289,10 +290,30 @@ private typing(c: *Canvas, w: &Writing, s: string, r: Rect, inner: Rect, multili
             out = spanning(w.grip, taken(c, w, s, inner, multiline, px, py))
             w.followed = (px, py)
 
-    if !dragged then w.gripped = None
+    // A drag that let go unseen is followed to where it did.
+    val dropped = c.dropped(r, FIELD_SLOT, true)
+
+    if !dragged
+        dropped match
+            Some(d) ->
+                val (px, py) = d.end
+                val (ox, oy) = d.began
+
+                if w.gripped != Some(d.began) && d.began != d.end
+                    w.unit = 1
+                    w.grip = taken(c, w, s, inner, multiline, ox, oy)
+                    w.gripped = Some(d.began)
+                    w.followed = d.began
+
+                if w.gripped == Some(d.began) && (d.end != w.followed || (d.held && !inner.holds(px, py)))
+                    out = spanning(w.grip, taken(c, w, s, inner, multiline, px, py))
+                    w.followed = d.end
+            None -> ()
+
+        w.gripped = None
 
     if !dragged && !hit
-        var e = Edited(s, sel)
+        var e = Edited(s, out)
         val rows = rows_in(c, inner)
 
         for p in c.keys()

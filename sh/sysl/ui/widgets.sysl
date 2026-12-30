@@ -384,6 +384,15 @@ struct Slider[T: Eq + PartialOrd]
     private unit(self) -> real =
         if self.grid() > 0.0 then self.grid() else (real(self.hi) - real(self.lo)) / 100.0
 
+    // The value under a pointer `x` across from the slider's left edge, on a track the knob travels
+    // `travel` of.
+    private drag_to(self, x: int, travel: int, span: real)
+        val at = x - KNOB / 2
+        val held = if at < 0 then 0 elif at > travel then travel else at
+
+        self.put(self.snap(real(held) * span / real(travel)))
+    end drag_to
+
     private put(self, want: T)
         if want != self.value.read()
             self.value.set(want)
@@ -410,13 +419,19 @@ impl[T: Eq + PartialOrd] View for Slider[T]
                        if mine then range + " focused" else range)
             None -> ()
 
-        if c.grab(r, DRAG_SLOT) && travel > 0 && span > 0.0
-            val (px, _) = c.pointer()
-            val at = px - r.x - KNOB / 2
-            val held = if at < 0 then 0 elif at > travel then travel else at
+        val dragged = c.grab(r, DRAG_SLOT)
+        val dropped = c.dropped(r, DRAG_SLOT, true)
 
-            self.put(self.snap(real(held) * span / real(travel)))
-        elif mine && span > 0.0
+        if dragged && travel > 0 && span > 0.0
+            val (px, _) = c.pointer()
+
+            self.drag_to(px - r.x, travel, span)
+        else
+            dropped match
+                Some(d) if travel > 0 && span > 0.0 -> self.drag_to(d.end.0 - r.x, travel, span)
+                _ -> ()
+
+        if !dragged && mine && span > 0.0
             // Each key moves from wherever the last one left the value, so two presses in one
             // frame are two steps.
             for p in c.keys()
@@ -454,6 +469,7 @@ impl[T: Eq + PartialOrd] View for Slider[T]
         c.fill(track, look.inert, TRACK_H / 2)
         c.fill(Rect(track.x, track.y, x + KNOB / 2, TRACK_H), color, TRACK_H / 2)
         c.fill(Rect(b.x + x, b.y, KNOB, KNOB), lighten(color, 30 + int(lit * 25.0)), KNOB / 2)
+        c.draggable(r)
         c.hit(r, self.grab)
     end paint
 
@@ -461,7 +477,8 @@ impl[T: Eq + PartialOrd] View for Slider[T]
 // `real` alike: `slider(volume, 0, 100, 260)`, `slider(gain, 0.0, 1.0, 260)`,
 // `slider(cutoff, 20.0, 2000.0, 260, step = 10.0)`. A step of zero, the default, is the finest grid
 // `T` holds: an `int` slider moves by whole numbers and a `real` one moves continuously. Give it an `id` and arrows, Home and End move it once
-// it has been tapped. `on_change` is called for each value a drag passes through and for each key. While
+// it has been tapped. `on_change` is called for each value a drag passes through and for each key, and for
+// the value where the pointer let go if it moved there after the last paint. While
 // the pointer is held the value is where the pointer is, so a handler that writes another is asked again
 // each frame.
 slider[T: Eq + PartialOrd + Zero](value: &Signal[T], lo: T, hi: T, width: int, step: T = T.zero(),

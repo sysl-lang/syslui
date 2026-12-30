@@ -214,6 +214,14 @@ trait Canvas
     // implementing it costs the convenience and never the frame.
     grab(*self, r: Rect, slot: int) -> bool = self.pressed(r)
 
+    // Say that the region `r` offers to `hit` is dragged on too, so a press on it that no paint was
+    // shown is known to have been a drag's and not a button's.
+    draggable(*self, r: Rect) = ()
+
+    // The end of a press no paint has been shown: the pointer moved or let go after `r` last looked.
+    // It is answered once, and only in the frame after the release. See `Grab.released` for `fresh`.
+    dropped(*self, r: Rect, slot: int, fresh: bool) -> Option[LetGo] = None
+
     // Is the press that is down already `r`'s under `slot`, having been claimed by `grab`? Unlike
     // `grab` it claims nothing, so a view whose rectangle changes while it is dragged -- a splitter's
     // rule -- can ask whether a drag is its own before deciding to follow it. A canvas with no grab
@@ -818,7 +826,7 @@ struct Recorder
         self.px = x
         self.py = y
         self.down = down
-        self.hold.moved(x, y, down)
+        self.hold.moved(x, y, down, self.taps.topmost(self.hold.began_x, self.hold.began_y))
         self.board.moved(x, y, down)
         self.chord.moved(x, y)
     end point
@@ -1045,6 +1053,11 @@ impl Canvas for Recorder
 
     override grab(*self, r: Rect, slot: int) -> bool =
         self.covers.admits(&self.hold) && self.hold.claim(self.placed(r), slot)
+
+    override draggable(*self, r: Rect) = self.taps.draggable(self.placed(r))
+
+    override dropped(*self, r: Rect, slot: int, fresh: bool) -> Option[LetGo] =
+        let_go_of(&self.hold, &self.covers, self.xforms.now(), self.placed(r), slot, fresh)
 
     override anchor(*self) -> int = self.hold.anchor
 

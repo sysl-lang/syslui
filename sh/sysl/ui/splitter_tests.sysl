@@ -686,3 +686,29 @@ private the_real_backend_draws_the_rule_and_the_panes_at_both_scales()
         assert(pixel_at(surf, 100 * s, 0) == edge && pixel_at(surf, 100 * s, 20 * s - 1) == edge,
                "the rule runs the whole height")
 end the_real_backend_draws_the_rule_and_the_panes_at_both_scales
+
+@test
+private a_rule_goes_to_where_the_pointer_let_go_between_two_paints()
+    val t = three()
+    var c = recorder()
+
+    render(t.view, &c, WIDE)
+    drag_from(t, &c, WIDE, 240, 330)
+    c.release(360, 50)
+    render(t.view, &c, WIDE)
+    assert_eq(t.left.read(), 360, "held and dragged")
+
+    c.point(360, 50, true)
+    render(t.view, &c, WIDE)
+    c.release(300, 50)
+    render(t.view, &c, WIDE)
+    assert_eq(t.left.read(), 300, "held, and not yet past the slop")
+
+    c.point(300, 50, true)
+    c.release(280, 50)
+    render(t.view, &c, WIDE)
+    assert_eq(t.left.read(), 280, "pressed and let go unseen")
+
+    render(t.view, &c, WIDE)
+    assert_eq(t.left.read(), 280)
+end a_rule_goes_to_where_the_pointer_let_go_between_two_paints

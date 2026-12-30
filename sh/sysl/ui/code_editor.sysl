@@ -433,6 +433,7 @@ struct Editor
         c.unclip()
         self.scrollbar(c, r)
         c.unclip()
+        c.draggable(r)
         c.hit(r, () -> ())
     end frame
 
@@ -473,7 +474,26 @@ struct Editor
                 self.gripped = Some((ox, oy))
                 self.spread(px, py)
             elif (px, py) != self.followed || !inner.holds(px, py) then self.spread(px, py)
-        else self.gripped = None
+        // A drag that let go unseen is followed to where it did.
+        val dropped = c.dropped(inner, EDITOR_SLOT, true)
+
+        if !dragged
+            dropped match
+                Some(d) ->
+                    val (px, py) = d.end
+                    val (ox, oy) = d.began
+
+                    if self.gripped != Some(d.began) && d.began != d.end
+                        self.unit = 1
+                        self.grip = self.taken(ox, oy)
+                        self.gripped = Some(d.began)
+                        self.followed = d.began
+
+                    if self.gripped == Some(d.began) && (d.end != self.followed || (d.held && !inner.holds(px, py)))
+                        self.spread(px, py)
+                None -> ()
+
+            self.gripped = None
 
         if !dragged && !hit && mine
             self.held = c.killed()

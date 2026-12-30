@@ -2,6 +2,7 @@ module sh.sysl.ui
 @tests
 
 import sysl.buf.{Buf, buf}
+import sysl.seq.{Sequence, generate}
 
 // What `on_change` is told, by each control and for each kind of edit: the user's own changes, once each and
 // with the signal already holding the new value, and nothing the program writes.
@@ -666,3 +667,294 @@ private a_slider_whose_handler_keeps_it_under_a_limit()
     frame_of(&c, v, TRACK_BOX, [press(Key.End), press(Key.Home)])
     assert_eq(x.read(), 0.0, "a key goes on from what the handler left")
 end a_slider_whose_handler_keeps_it_under_a_limit
+
+// ## A release between two paints
+//
+// A pointer may move and let go after one paint and before the next, and what held it takes where it let go.
+
+// A slider whose value is the pointer's place less eight, telling `log`.
+private measured_out(n: &Signal[int], log: &Told, id: int = 1) -> &View =
+    slider(n, 0, 204, 220, id = id, on_change = i -> log.hear(s"$i", s"${n.read()}"))
+
+@test
+private a_slider_takes_the_value_where_the_pointer_let_go()
+    val n = signal(0)
+    val log = told()
+    val v = measured_out(n, log)
+    var c = recorder()
+
+    render(v, &c, TRACK_BOX)
+    c.point(38, 8, true)
+    render(v, &c, TRACK_BOX)
+    assert_eq(log.since(), "[30]")
+
+    c.release(68, 8)
+    render(v, &c, TRACK_BOX)
+    assert_eq(log.since(), "[60]")
+
+    render(v, &c, TRACK_BOX)
+    assert_eq(log.since(), "", "once")
+end a_slider_takes_the_value_where_the_pointer_let_go
+
+@test
+private a_slider_pressed_and_let_go_between_two_paints_takes_the_release_point()
+    val n = signal(0)
+    val log = told()
+    val v = measured_out(n, log)
+    var c = recorder()
+
+    render(v, &c, TRACK_BOX)
+    c.point(38, 8, true)
+    c.release(68, 8)
+    render(v, &c, TRACK_BOX)
+    assert_eq(log.since(), "[60]")
+
+    c.point(108, 8, true)
+    c.release(108, 8)
+    render(v, &c, TRACK_BOX)
+    assert_eq(log.since(), "[100]", "a tap that never moved")
+    render(v, &c, TRACK_BOX)
+    assert_eq(log.since(), "")
+end a_slider_pressed_and_let_go_between_two_paints_takes_the_release_point
+
+@test
+private a_slider_let_go_outside_itself_is_clamped()
+    val n = signal(0)
+    val log = told()
+    val v = measured_out(n, log)
+    var c = recorder()
+
+    render(v, &c, TRACK_BOX)
+    c.point(38, 8, true)
+    render(v, &c, TRACK_BOX)
+    c.release(900, 300)
+    render(v, &c, TRACK_BOX)
+    assert_eq(log.since(), "[30][204]")
+
+    c.point(38, 8, true)
+    render(v, &c, TRACK_BOX)
+    c.release(-50, -50)
+    render(v, &c, TRACK_BOX)
+    assert_eq(log.since(), "[30][0]")
+end a_slider_let_go_outside_itself_is_clamped
+
+@test
+private a_slider_let_go_where_it_was_is_told_nothing_more()
+    val n = signal(0)
+    val log = told()
+    val v = slider(n, 0, 204, 220, on_change = i ->
+        log.hear(s"$i", s"$i")
+        n.set(7))
+    var c = recorder()
+
+    render(v, &c, TRACK_BOX)
+    c.point(38, 8, true)
+    render(v, &c, TRACK_BOX)
+    assert_eq(log.since(), "[30]")
+
+    c.release(38, 8)
+    render(v, &c, TRACK_BOX)
+    assert_eq(log.since(), "", "even where the handler wrote another")
+    assert_eq(n.read(), 7)
+end a_slider_let_go_where_it_was_is_told_nothing_more
+
+@test
+private a_slider_keeps_its_release_through_a_second_press_elsewhere()
+    val n = signal(0)
+    val log = told()
+    val v = measured_out(n, log)
+    var c = recorder()
+
+    render(v, &c, TRACK_BOX)
+    c.point(38, 8, true)
+    render(v, &c, TRACK_BOX)
+    c.release(68, 8)
+    c.point(500, 500, true)
+    render(v, &c, TRACK_BOX)
+    assert_eq(log.since(), "[30][60]")
+    c.release(500, 500)
+    render(v, &c, TRACK_BOX)
+    assert_eq(log.since(), "")
+end a_slider_keeps_its_release_through_a_second_press_elsewhere
+
+@test
+private a_slider_gone_from_the_view_is_told_nothing()
+    val n = signal(0)
+    val log = told()
+    val v = measured_out(n, log)
+    var c = recorder()
+
+    render(v, &c, TRACK_BOX)
+    c.point(38, 8, true)
+    render(v, &c, TRACK_BOX)
+    c.release(68, 8)
+    render(text("gone"), &c, TRACK_BOX)
+    render(v, &c, TRACK_BOX)
+    assert_eq(log.since(), "[30]")
+
+    c.point(108, 8, false)
+    render(v, &c, TRACK_BOX)
+    assert_eq(log.since(), "", "and the hold is let go")
+end a_slider_gone_from_the_view_is_told_nothing
+
+@test
+private a_slider_that_appears_where_a_button_was_tapped_is_not_moved()
+    val n = signal(0)
+    val log = told()
+    var c = recorder()
+
+    render(button("go", () -> ()), &c, TRACK_BOX)
+    c.point(108, 8, true)
+    c.release(108, 8)
+    render(measured_out(n, log), &c, TRACK_BOX)
+    assert_eq(log.since(), "")
+end a_slider_that_appears_where_a_button_was_tapped_is_not_moved
+
+@test
+private only_the_slider_that_was_held_takes_the_release()
+    val a = signal(0)
+    val b = signal(0)
+    val log = told()
+    val v = column([measured_out(a, log, 1), measured_out(b, log, 2)], 0)
+    val r = Rect(0, 0, 220, 32)
+    var c = recorder()
+
+    render(v, &c, r)
+    c.point(38, 8, true)
+    render(v, &c, r)
+    c.release(68, 24)
+    render(v, &c, r)
+    assert_eq(a.read(), 60)
+    assert_eq(b.read(), 0)
+
+    c.point(38, 24, true)
+    c.release(48, 24)
+    render(v, &c, r)
+    assert_eq(a.read(), 60)
+    assert_eq(b.read(), 40)
+end only_the_slider_that_was_held_takes_the_release
+
+@test
+private a_stepped_slider_lands_on_its_grid_where_it_was_let_go()
+    val n = signal(0.0)
+    val v = slider(n, 0.0, 10.0, 220, step = 2.5)
+    var c = recorder()
+
+    render(v, &c, TRACK_BOX)
+    c.point(8, 8, true)
+    render(v, &c, TRACK_BOX)
+    c.release(8 + 150, 8)
+    render(v, &c, TRACK_BOX)
+    assert_eq(n.read(), 7.5)
+end a_stepped_slider_lands_on_its_grid_where_it_was_let_go
+
+@test
+private a_key_after_a_release_goes_on_from_the_release_point()
+    val n = signal(0)
+    val log = told()
+    val v = measured_out(n, log)
+    var c = recorder()
+
+    render(v, &c, TRACK_BOX)
+    c.point(38, 8, true)
+    render(v, &c, TRACK_BOX)
+    c.release(68, 8)
+    c.key(press(Key.Right))
+    render(v, &c, TRACK_BOX)
+    assert_eq(log.since(), "[30][60][61]")
+end a_key_after_a_release_goes_on_from_the_release_point
+
+@test
+private a_scroll_bar_takes_where_its_thumb_was_let_go()
+    val offset = signal(0)
+    val list = scroll(column(generate(20usize, i -> text("x")), 0), offset, 100)
+    val r = Rect(0, 0, 100, 100)
+    var c = recorder()
+
+    render(list, &c, r)
+    c.point(97, 50, true)
+    render(list, &c, r)
+    assert_eq(offset.read(), 111)
+    c.release(97, 80)
+    render(list, &c, r)
+    assert_eq(offset.read(), 207)
+end a_scroll_bar_takes_where_its_thumb_was_let_go
+
+@test
+private a_list_is_panned_the_whole_way_to_where_the_finger_left_it()
+    val offset = signal(0)
+    val list = scroll(column(generate(20usize, i -> text("x")), 0), offset, 100)
+    val r = Rect(0, 0, 100, 100)
+    var c = recorder()
+
+    render(list, &c, r)
+    c.point(40, 80, true)
+    render(list, &c, r)
+    c.point(40, 60, true)
+    render(list, &c, r)
+    c.release(40, 30)
+    render(list, &c, r)
+    render(list, &c, r)
+    assert_eq(offset.read(), 50)
+end a_list_is_panned_the_whole_way_to_where_the_finger_left_it
+
+@test
+private a_selection_reaches_where_the_pointer_let_go()
+    val sel = signal(Selection(0, 0))
+    val v = selectable("abcdef", sel)
+    var c = recorder()
+
+    render(v, &c, FIELD_BOX)
+    c.point(8, 8, true)
+    render(v, &c, FIELD_BOX)
+    c.release(32, 8)
+    render(v, &c, FIELD_BOX)
+    assert_eq(sel.read(), Selection(1, 4))
+
+    c.point(16, 8, true)
+    c.release(40, 8)
+    render(v, &c, FIELD_BOX)
+    assert_eq(sel.read(), Selection(2, 5), "pressed and let go unseen")
+end a_selection_reaches_where_the_pointer_let_go
+
+@test
+private a_fields_selection_reaches_where_the_pointer_let_go()
+    val t = signal("abcdef")
+    val v = text_field(t, 1)
+    var c = recorder()
+
+    render(v, &c, FIELD_BOX)
+    c.point(14, 14, true)
+    render(v, &c, FIELD_BOX)
+    c.release(38, 14)
+    render(v, &c, FIELD_BOX)
+    assert_eq(c.editing(), Selection(1, 4))
+
+    render(v, &c, FIELD_BOX)
+    c.tick(1.0, 1.0)
+    c.point(22, 14, true)
+    c.release(46, 14)
+    render(v, &c, FIELD_BOX)
+    assert_eq(c.editing(), Selection(2, 5), "pressed and let go unseen")
+end a_fields_selection_reaches_where_the_pointer_let_go
+
+@test
+private an_editors_selection_reaches_where_the_pointer_let_go()
+    val d = document("abcdef")
+    val e = code_editor(d, 1)
+    val r = Rect(0, 0, 500, 32)
+    var c = recorder()
+
+    render(e, &c, r)
+    c.point(48, 5, true)
+    render(e, &c, r)
+    c.release(64, 5)
+    render(e, &c, r)
+    assert_eq(d.selected(), "bc")
+
+    c.tick(1.0, 1.0)
+    c.point(56, 5, true)
+    c.release(80, 5)
+    render(e, &c, r)
+    assert_eq(d.selected(), "cde", "pressed and let go unseen")
+end an_editors_selection_reaches_where_the_pointer_let_go

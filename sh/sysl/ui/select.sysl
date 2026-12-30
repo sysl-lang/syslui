@@ -65,9 +65,19 @@ impl View for Selectable
         // **Both ends from where the press began and where the pointer is now**, recomputed every
         // frame. The view stores no anchor, so there is no first frame to notice and no half-set
         // state to leave behind.
-        if c.grab(r, SELECT_SLOT)
-            val (ox, _) = c.press_origin()
-            val (px, _) = c.pointer()
+        val dragged = c.grab(r, SELECT_SLOT)
+        val dropped = c.dropped(r, SELECT_SLOT, true)
+
+        // The two ends across: of the press being held, or of one that moved and let go unseen.
+        val ends =
+            if dragged then Some((c.press_origin().0, c.pointer().0))
+            else
+                dropped match
+                    Some(d) if d.held || d.began != d.end -> Some((d.began.0, d.end.0))
+                    _ -> None
+
+        if ends != None
+            val (ox, px) = ends.unwrap()
             val want = Selection(c.text_at(self.s, ox - r.x), c.text_at(self.s, px - r.x))
 
             // Guarded on the value moving, exactly as the slider's is: an unguarded write would mark
