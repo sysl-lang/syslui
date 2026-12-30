@@ -7,7 +7,7 @@ package {
 }
 
 dependencies {
-  syslui  { git = "github.com/sysl-lang/syslui",  version = "0.3.3" }
+  syslui  { git = "github.com/sysl-lang/syslui",  version = "0.3.4" }
   plutovg { git = "github.com/sysl-lang/plutovg", version = "0.2.10" }
 }
 
